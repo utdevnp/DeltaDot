@@ -1,6 +1,6 @@
 {
   "name": "deltadot-desktop",
-  "version": "1.1.5",
+  "version": "1.1.8",
   "description": "DeltaDot Desktop — Git workspace sync checker",
   "type": "module",
   "main": "dist-electron/electron/main.js",
@@ -10,7 +10,7 @@
     "build": "npm run build:renderer && npm run build:electron",
     "build:renderer": "vite build",
     "build:electron": "tsc -p tsconfig.node.json",
-    "test": "npm run build:electron && node --test scripts/sqlite-storage.test.mjs",
+    "test": "npm run build:electron && node --test scripts/*.test.mjs",
     "start": "NODE_ENV=production electron dist-electron/electron/main.js",
     "preview": "vite preview",
     "prepackage": "node scripts/increment-build-version.js",
@@ -18,7 +18,16 @@
     "package:dir": "npm run build && electron-builder --dir"
   },
   "dependencies": {
-    "@kubernetes/client-node": "^2.0.0"
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/commands": "^6.11.1",
+    "@codemirror/lang-json": "^6.0.2",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/lint": "^6.9.8",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.43.15",
+    "@kubernetes/client-node": "^2.0.0",
+    "@lezer/highlight": "^1.2.5",
+    "@xyflow/react": "^13.0.2"
   },
   "devDependencies": {
     "@rolldown/binding-darwin-arm64": "^1.2.0",

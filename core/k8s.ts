@@ -261,6 +261,27 @@ export async function getKubeDeploymentDetail(
   }
 }
 
+/** Read a single named resource. Used by notification operation polling; never lists a namespace. */
+export async function getKubeResourceExists(
+  contextName: string,
+  namespace: string,
+  kindId: string,
+  name: string,
+): Promise<boolean> {
+  const spec = RESOURCE_SPECS[kindId];
+  if (!spec) throw new Error(`Unsupported Kubernetes resource kind: ${kindId}`);
+  const kc = makeConfig(contextName);
+  const api: any = kc.makeApiClient(k8s.KubernetesObjectApi);
+  try {
+    await api.read({ apiVersion: spec.apiVersion, kind: spec.kind, metadata: { name, ...(spec.namespaced === false ? {} : { namespace }) } });
+    return true;
+  } catch (err) {
+    const code = err instanceof k8s.ApiException ? Number(err.code) : Number((err as any)?.statusCode ?? (err as any)?.response?.statusCode);
+    if (code === 404) return false;
+    throw new Error(describeError(err, contextName));
+  }
+}
+
 export async function getKubeDeploymentPods(
   contextName: string,
   namespace: string,
@@ -368,7 +389,7 @@ export async function restartKubeDeployment(
   contextName: string,
   namespace: string,
   name: string,
-): Promise<void> {
+): Promise<{ baselineUpdatedAt: string; restartedAt: string }> {
   const kc = makeConfig(contextName);
   const apps = kc.makeApiClient(k8s.AppsV1Api);
   try {
@@ -377,21 +398,33 @@ export async function restartKubeDeployment(
     deployment.spec.template ??= {};
     deployment.spec.template.metadata ??= {};
     deployment.spec.template.metadata.annotations ??= {};
-    deployment.spec.template.metadata.annotations['kubectl.kubernetes.io/restartedAt'] = new Date().toISOString();
+    const baselineUpdatedAt = deployment.spec.template.metadata.annotations['kubectl.kubernetes.io/restartedAt'] ?? '';
+    const restartedAt = new Date().toISOString();
+    deployment.spec.template.metadata.annotations['kubectl.kubernetes.io/restartedAt'] = restartedAt;
     await apps.replaceNamespacedDeployment({
       name,
       namespace,
       body: deployment,
     });
+    return { baselineUpdatedAt, restartedAt };
   } catch (err) {
     throw new Error(describeError(err, contextName));
   }
 }
 
-export async function restartAllKubeDeployments(contextName: string, namespace: string): Promise<number> {
+export async function restartAllKubeDeployments(contextName: string, namespace: string): Promise<{ count: number; targets: Array<{ namespace: string; name: string; baselineUpdatedAt: string }>; failures: Array<{ namespace: string; name: string; error: string }> }> {
   const deployments = await getKubeDeployments(contextName, namespace);
-  await Promise.all(deployments.map((deployment) => restartKubeDeployment(contextName, deployment.namespace, deployment.name)));
-  return deployments.length;
+  const results = await Promise.all(deployments.map(async (deployment) => {
+    try {
+      const result = await restartKubeDeployment(contextName, deployment.namespace, deployment.name);
+      return { target: { namespace: deployment.namespace, name: deployment.name, baselineUpdatedAt: result.baselineUpdatedAt } };
+    } catch (error) {
+      return { failure: { namespace: deployment.namespace, name: deployment.name, error: error instanceof Error ? error.message : String(error) } };
+    }
+  }));
+  const targets = results.flatMap((result) => result.target ? [result.target] : []);
+  const failures = results.flatMap((result) => result.failure ? [result.failure] : []);
+  return { count: targets.length, targets, failures };
 }
 
 export async function deleteKubeJob(

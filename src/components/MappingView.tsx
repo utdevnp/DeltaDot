@@ -132,6 +132,8 @@ interface Props {
   onPersist: (tabs: DeploymentMappingTab[], activeTabId: string) => void;
   onDisplayChange: (display: 'all' | 'domain') => void;
   onOpenPR: (pr: PR) => void;
+  onMappingReportResult: (success: boolean, tabId: string, tabName: string, requestedAt: string, error?: string) => void;
+  onMappingDiffDetected: (tabId: string, tabName: string, mappings: string[], requestedAt: string) => void;
 }
 
 function buildLegacyTab(mappings: DeploymentMapping[], context?: string): DeploymentMappingTab {
@@ -166,7 +168,7 @@ function deploymentAge(deployment?: KubeDeploymentSummary): string {
   return timestamp ? timeAgo(timestamp) : '';
 }
 
-export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, provider, token, mappingTabs, legacyMappings, preferredContext, preferredTabId, preferredDisplay, editing, syncing, onEdit, onCancel, onPersist, onDisplayChange, onOpenPR }: Props) {
+export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, provider, token, mappingTabs, legacyMappings, preferredContext, preferredTabId, preferredDisplay, editing, syncing, onEdit, onCancel, onPersist, onDisplayChange, onOpenPR, onMappingReportResult, onMappingDiffDetected }: Props) {
   const [contexts, setContexts] = useState<KubeContext[]>([]);
   const [tabs, setTabs] = useState<DeploymentMappingTab[]>(() => mappingTabs.length ? mappingTabs : [buildLegacyTab(legacyMappings, preferredContext)]);
   const [activeTabId, setActiveTabId] = useState(() => mappingTabs.find((tab) => tab.id === preferredTabId)?.id ?? mappingTabs[0]?.id ?? 'mapping-default');
@@ -180,6 +182,8 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
   const [draft, setDraft] = useState<DeploymentMapping[]>([]);
   const changeCounts = useMemo(() => Object.fromEntries(draft.map((mapping) => [mapping.id, mapping.comparison ?? null])), [draft]);
   const [loadedMappings, setLoadedMappings] = useState<DeploymentMapping[]>([]);
+  const loadedMappingsRef = useRef(loadedMappings);
+  loadedMappingsRef.current = loadedMappings;
   const [draggedId, setDraggedId] = useState('');
   const [refreshKey, setRefreshKey] = useState(0);
   const [reportSnapshot, setReportSnapshot] = useState<MappingReportSnapshot | null>(null);
@@ -475,6 +479,7 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
     if (!selectedContext || !contexts.some((context) => context.name === selectedContext)) { setLoading(false); setDeployments([]); setDraft(activeTab?.mappings ?? []); setLoadedMappings(activeTab?.mappings ?? []); if (selectedContext) setError('This Kubernetes context is disabled in DeltaDot. Select an enabled context.'); return; }
     let live = true;
     async function loadSelectedTab() {
+      const requestedAt = new Date().toISOString();
       setLoading(true); setError('');
       try {
         const items = await window.api.k8sDeployments(selectedContext, 'default');
@@ -521,6 +526,15 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
           if (!live) return;
           const comparisons = Object.fromEntries(results);
           rowsWithChecks = rows.map((mapping) => ({ ...mapping, comparison: comparisons[mapping.id] ?? undefined }));
+          const previousById = new Map(loadedMappingsRef.current.map((mapping) => [mapping.id, mapping.comparison]));
+          const changedMappings = rowsWithChecks.filter((mapping) => {
+            const before = previousById.get(mapping.id);
+            const after = mapping.comparison;
+            if (!before || !after || after.error || after.status === 'not-synced' || before.status === 'not-synced') return false;
+            return [before.status, before.count, before.baseAheadCount, before.baseBehindCount, before.latestTag, before.deployedTag].join('|')
+              !== [after.status, after.count, after.baseAheadCount, after.baseBehindCount, after.latestTag, after.deployedTag].join('|');
+          }).map((mapping) => mapping.deployment);
+          if (changedMappings.length) onMappingDiffDetected(activeTabId, tab?.name ?? 'Mapping', changedMappings, requestedAt);
         }
         setDeployments(items.map((deployment) => ({ ...deployment, context: selectedContext })));
         setDraft(rowsWithChecks);
@@ -537,7 +551,7 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
     }
     void loadSelectedTab();
     return () => { live = false; };
-  }, [selectedContext, activeTabId, refreshKey, contexts]);
+  }, [selectedContext, activeTabId, refreshKey, contexts, onMappingDiffDetected]);
 
   const isSynced = (mapping: DeploymentMapping) => {
     if (mapping.noRepo) return false;
@@ -570,6 +584,7 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
   };
   const generateReport = async () => {
     if (!activeTab || reportLoading) return;
+    const requestedAt = new Date().toISOString();
     const initialRows = contextMappings.map((mapping) => ({
       mapping: { ...mapping },
       deployment: deployments.find((item) => item.context === mapping.context && item.namespace === mapping.namespace && item.name === mapping.deployment),
@@ -624,6 +639,11 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
       };
       setReportSnapshot(completedReport);
       await window.api.saveCurrentMappingReport(workspaceId, completedReport).catch(() => undefined);
+      onMappingReportResult(true, activeTab.id, activeTab.name, requestedAt);
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      setError(`Could not generate mapping report: ${message}`);
+      onMappingReportResult(false, activeTab.id, activeTab.name, requestedAt, message);
     } finally {
       setReportLoading(false);
     }

@@ -14,6 +14,6 @@ export async function loadKubeContextSettings(): Promise<KubeContextSettings> {
   return normalize(database().loadKubeContextSettings());
 }
 
-export async function saveKubeContextSettings(settings: KubeContextSettings): Promise<void> {
-  database().saveKubeContextSettings(settings);
+export async function saveKubeContextSettings(contextName: string, setting: KubeContextSettings[string]): Promise<void> {
+  database().saveKubeContextSetting(contextName, setting);
 }

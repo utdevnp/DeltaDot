@@ -3,9 +3,9 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync
 import { dirname, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
-import type { AppConfig, CacheFile, DeploymentMappingTab, KubeContextSettings, PR, RepoState, Workspace } from './types.js';
+import type { AppConfig, AppNotification, CacheFile, DeploymentMappingTab, InfraProfile, InfraScopeMap, InfraSimulationRun, InfraSimulatorSettings, InfraTokenProfile, InfraScenario, KubeContextSettings, NotificationOperation, NotificationPreferences, PR, RepoState, Workspace } from './types.js';
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 5;
 const DEFAULT_DB_PATH = join(homedir(), '.deltadot', 'deltadot.sqlite');
 const DEFAULT_LEGACY_ROOT = join(homedir(), '.deltadot');
 
@@ -32,8 +32,10 @@ function includesFields(actual: unknown, expected: unknown): boolean {
 export class DeltaDotDatabase {
   private readonly db: DatabaseSync;
   private readonly legacyRoot: string;
+  readonly databasePath: string;
 
   constructor(databasePath = DEFAULT_DB_PATH, legacyRoot = DEFAULT_LEGACY_ROOT) {
+    this.databasePath = resolve(databasePath);
     mkdirSync(dirname(databasePath), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(databasePath, { timeout: 5000 });
     this.legacyRoot = legacyRoot;
@@ -44,9 +46,16 @@ export class DeltaDotDatabase {
   }
 
   private createSchema(): void {
-    const current = Number((this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
+    let current = Number((this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
     if (current > SCHEMA_VERSION) throw new Error(`Database schema ${current} is newer than this app supports (${SCHEMA_VERSION}).`);
-    if (current === 1) this.migrateV1ToV2();
+    if (current === 1) { this.migrateV1ToV2(); current = 2; }
+    if (current === 2) { this.db.exec('PRAGMA user_version = 3;'); current = 3; }
+    if (current === 3) {
+      const exists = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='notifications'").get();
+      if (exists) this.db.exec('ALTER TABLE notifications ADD COLUMN requested_at TEXT;');
+      this.db.exec('PRAGMA user_version = 4;');
+      current = 4;
+    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS app_settings (
         key TEXT PRIMARY KEY,
@@ -146,8 +155,105 @@ export class DeltaDotDatabase {
         generated_at TEXT NOT NULL,
         snapshot_json TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS notifications (
+        id TEXT PRIMARY KEY,
+        category TEXT NOT NULL,
+        title TEXT NOT NULL,
+        message TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        requested_at TEXT,
+        read_at TEXT,
+        destination_json TEXT NOT NULL,
+        operation_id TEXT
+      );
+      CREATE INDEX IF NOT EXISTS notifications_by_created ON notifications(created_at DESC);
+      CREATE INDEX IF NOT EXISTS notifications_unread ON notifications(read_at, created_at DESC);
+      CREATE TABLE IF NOT EXISTS notification_operations (
+        id TEXT PRIMARY KEY,
+        category TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        context TEXT NOT NULL,
+        namespace TEXT NOT NULL,
+        resource_kind TEXT NOT NULL,
+        resource_name TEXT NOT NULL,
+        baseline_updated_at TEXT,
+        created_at TEXT NOT NULL,
+        error TEXT
+      );
+      CREATE INDEX IF NOT EXISTS notification_operations_pending ON notification_operations(status, created_at);
     `);
-    if (current === 0) this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+    if (current < SCHEMA_VERSION) {
+      this.transaction(() => {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS infra_profiles (
+            workspace_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            release_label TEXT NOT NULL DEFAULT '',
+            parent_profile_id TEXT,
+            compare_profile_id TEXT,
+            scope_map_id TEXT,
+            graph_json TEXT NOT NULL DEFAULT '{"nodes":[],"edges":[]}',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (workspace_id, id),
+            FOREIGN KEY (workspace_id) REFERENCES workspaces(id)
+          );
+          CREATE INDEX IF NOT EXISTS infra_profiles_by_workspace ON infra_profiles(workspace_id, updated_at DESC);
+          CREATE TABLE IF NOT EXISTS infra_scope_maps (
+            workspace_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            source_type TEXT NOT NULL CHECK (source_type IN ('file', 'url', 'manual')),
+            source_ref TEXT,
+            entries_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (workspace_id, id),
+            FOREIGN KEY (workspace_id) REFERENCES workspaces(id)
+          );
+          CREATE TABLE IF NOT EXISTS infra_token_profiles (
+            workspace_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            profile_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            token_json TEXT NOT NULL,
+            PRIMARY KEY (workspace_id, id),
+            FOREIGN KEY (workspace_id, profile_id) REFERENCES infra_profiles(workspace_id, id) ON DELETE CASCADE
+          );
+          CREATE INDEX IF NOT EXISTS infra_tokens_by_profile ON infra_token_profiles(workspace_id, profile_id);
+          CREATE TABLE IF NOT EXISTS infra_scenarios (
+            workspace_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            scenario_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (workspace_id, id),
+            FOREIGN KEY (workspace_id) REFERENCES workspaces(id)
+          );
+          CREATE TABLE IF NOT EXISTS infra_simulation_runs (
+            workspace_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            profile_id TEXT NOT NULL,
+            compare_profile_id TEXT,
+            mode TEXT,
+            scenario_id TEXT NOT NULL,
+            result_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (workspace_id, id),
+            FOREIGN KEY (workspace_id) REFERENCES workspaces(id)
+          );
+          CREATE INDEX IF NOT EXISTS infra_runs_by_workspace ON infra_simulation_runs(workspace_id, created_at DESC);
+          CREATE TABLE IF NOT EXISTS infra_simulator_settings (
+            workspace_id TEXT PRIMARY KEY,
+            settings_json TEXT NOT NULL,
+            FOREIGN KEY (workspace_id) REFERENCES workspaces(id)
+          );
+          PRAGMA user_version = ${SCHEMA_VERSION};
+        `);
+      });
+    }
   }
 
   private migrateV1ToV2(): void {
@@ -200,6 +306,66 @@ export class DeltaDotDatabase {
 
   setSetting<T>(key: string, value: T): void {
     this.db.prepare('INSERT INTO app_settings(key, value_json) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json').run(key, json(value));
+  }
+
+  loadNotificationPreferences(): NotificationPreferences {
+    return this.getSetting<NotificationPreferences>('notificationPreferences', {
+      categories: { repositories: true, prs: true, kubernetes: true, mapping: true },
+      kubeContexts: [],
+    }) ?? { categories: { repositories: true, prs: true, kubernetes: true, mapping: true }, kubeContexts: [] };
+  }
+
+  saveNotificationPreferences(preferences: NotificationPreferences): void {
+    this.setSetting('notificationPreferences', preferences);
+  }
+
+  addNotification(notification: AppNotification, operationId?: string): void {
+    this.db.prepare(`INSERT INTO notifications(id, category, title, message, created_at, requested_at, read_at, destination_json, operation_id)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET category=excluded.category, title=excluded.title, message=excluded.message,
+        created_at=excluded.created_at, requested_at=excluded.requested_at, read_at=excluded.read_at, destination_json=excluded.destination_json, operation_id=excluded.operation_id`)
+      .run(notification.id, notification.category, notification.title, notification.message, notification.createdAt,
+        notification.requestedAt ?? null, notification.readAt, json(notification.destination), operationId ?? null);
+    this.db.prepare(`DELETE FROM notifications WHERE id IN (SELECT id FROM notifications ORDER BY created_at DESC LIMIT -1 OFFSET 500)`).run();
+  }
+
+  listNotifications(limit = 500): AppNotification[] {
+    const rows = this.db.prepare(`SELECT n.id, n.category, n.title, n.message, n.created_at, n.read_at, n.destination_json,
+      COALESCE(n.requested_at, o.created_at) AS requested_at
+      FROM notifications n LEFT JOIN notification_operations o ON o.id=n.operation_id ORDER BY n.created_at DESC LIMIT ?`).all(Math.max(1, Math.min(500, limit))) as Array<{
+        id: string; category: AppNotification['category']; title: string; message: string; created_at: string;
+        read_at: string | null; destination_json: string; requested_at: string | null;
+      }>;
+    return rows.map((row) => ({ id: row.id, category: row.category, title: row.title, message: row.message,
+      createdAt: row.created_at, ...(row.requested_at ? { requestedAt: row.requested_at } : {}), readAt: row.read_at, destination: JSON.parse(row.destination_json) as AppNotification['destination'] }));
+  }
+
+  markNotificationRead(id: string, readAt = new Date().toISOString()): void {
+    this.db.prepare('UPDATE notifications SET read_at = COALESCE(read_at, ?) WHERE id = ?').run(readAt, id);
+  }
+
+  markAllNotificationsRead(readAt = new Date().toISOString()): void {
+    this.db.prepare('UPDATE notifications SET read_at = ? WHERE read_at IS NULL').run(readAt);
+  }
+
+  addNotificationOperation(operation: NotificationOperation): void {
+    this.db.prepare(`INSERT INTO notification_operations(id, category, kind, status, context, namespace, resource_kind, resource_name, baseline_updated_at, created_at, error)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(operation.id, operation.category, operation.kind, operation.status, operation.context, operation.namespace,
+        operation.resourceKind, operation.resourceName, operation.baselineUpdatedAt ?? null, operation.createdAt, operation.error ?? null);
+  }
+
+  listPendingNotificationOperations(): NotificationOperation[] {
+    const rows = this.db.prepare(`SELECT id, category, kind, status, context, namespace, resource_kind, resource_name, baseline_updated_at, created_at, error
+      FROM notification_operations WHERE status='pending' ORDER BY created_at`).all() as Array<Record<string, string | null>>;
+    return rows.map((row) => ({ id: row.id!, category: row.category as NotificationOperation['category'], kind: row.kind as NotificationOperation['kind'],
+      status: row.status as NotificationOperation['status'], context: row.context!, namespace: row.namespace!, resourceKind: row.resource_kind!,
+      resourceName: row.resource_name!, ...(row.baseline_updated_at == null ? {} : { baselineUpdatedAt: row.baseline_updated_at }),
+      createdAt: row.created_at!, ...(row.error == null ? {} : { error: row.error }) }));
+  }
+
+  updateNotificationOperation(id: string, status: NotificationOperation['status'], error?: string): void {
+    this.db.prepare('UPDATE notification_operations SET status=?, error=? WHERE id=?').run(status, error ?? null, id);
   }
 
   loadGlobalConfig(): Partial<AppConfig> {
@@ -314,6 +480,11 @@ export class DeltaDotDatabase {
     this.setSetting('kubeContextSettings', settings);
   }
 
+  saveKubeContextSetting(contextName: string, setting: KubeContextSettings[string]): void {
+    const settings = this.loadKubeContextSettings();
+    this.saveKubeContextSettings({ ...settings, [contextName]: setting });
+  }
+
   loadCache(workspace: string, base?: string, release?: string): CacheFile | null {
     if (base !== undefined && release !== undefined) {
       const row = this.db.prepare('SELECT cache_json FROM comparison_cache WHERE workspace=? AND base=? AND release=?').get(workspace, base, release) as { cache_json: string } | undefined;
@@ -395,6 +566,105 @@ export class DeltaDotDatabase {
     this.db.prepare(`INSERT INTO current_reports(workspace_id, generated_at, snapshot_json) VALUES(?, ?, ?)
       ON CONFLICT(workspace_id) DO UPDATE SET generated_at=excluded.generated_at, snapshot_json=excluded.snapshot_json`)
       .run(workspaceId, new Date().toISOString(), json(report));
+  }
+
+  listInfraProfiles(workspaceId: string): InfraProfile[] {
+    const rows = this.db.prepare(`SELECT id, workspace_id, name, release_label, parent_profile_id, compare_profile_id,
+      scope_map_id, graph_json, created_at, updated_at FROM infra_profiles WHERE workspace_id=? ORDER BY updated_at DESC`).all(workspaceId) as Array<Record<string, string | null>>;
+    return rows.map((row) => ({
+      id: row.id!, workspaceId: row.workspace_id!, name: row.name!, releaseLabel: row.release_label ?? '',
+      ...(row.parent_profile_id ? { parentProfileId: row.parent_profile_id } : {}),
+      ...(row.compare_profile_id ? { compareProfileId: row.compare_profile_id } : {}),
+      ...(row.scope_map_id ? { scopeMapId: row.scope_map_id } : {}),
+      graph: parseJson(row.graph_json, { nodes: [], edges: [] }), createdAt: row.created_at!, updatedAt: row.updated_at!,
+    }));
+  }
+
+  saveInfraProfile(profile: InfraProfile): void {
+    this.db.prepare(`INSERT INTO infra_profiles(workspace_id, id, name, release_label, parent_profile_id, compare_profile_id,
+      scope_map_id, graph_json, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(workspace_id, id) DO UPDATE SET name=excluded.name, release_label=excluded.release_label,
+        parent_profile_id=excluded.parent_profile_id, compare_profile_id=excluded.compare_profile_id,
+        scope_map_id=excluded.scope_map_id, graph_json=excluded.graph_json, updated_at=excluded.updated_at`)
+      .run(profile.workspaceId, profile.id, profile.name, profile.releaseLabel, profile.parentProfileId ?? null,
+        profile.compareProfileId ?? null, profile.scopeMapId ?? null, json(profile.graph), profile.createdAt, profile.updatedAt);
+  }
+
+  deleteInfraProfile(workspaceId: string, profileId: string): void {
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM infra_token_profiles WHERE workspace_id=? AND profile_id=?').run(workspaceId, profileId);
+      this.db.prepare('DELETE FROM infra_profiles WHERE workspace_id=? AND id=?').run(workspaceId, profileId);
+      this.db.prepare('UPDATE infra_profiles SET compare_profile_id=NULL WHERE workspace_id=? AND compare_profile_id=?').run(workspaceId, profileId);
+    });
+  }
+
+  listInfraScopeMaps(workspaceId: string): InfraScopeMap[] {
+    const rows = this.db.prepare(`SELECT id, workspace_id, name, source_type, source_ref, entries_json, created_at
+      FROM infra_scope_maps WHERE workspace_id=? ORDER BY created_at DESC`).all(workspaceId) as Array<Record<string, string | null>>;
+    return rows.map((row) => ({ id: row.id!, workspaceId: row.workspace_id!, name: row.name!,
+      sourceType: row.source_type as InfraScopeMap['sourceType'], ...(row.source_ref ? { sourceRef: row.source_ref } : {}),
+      entries: parseJson(row.entries_json, []), createdAt: row.created_at! }));
+  }
+
+  saveInfraScopeMap(scopeMap: InfraScopeMap): void {
+    this.db.prepare(`INSERT INTO infra_scope_maps(workspace_id, id, name, source_type, source_ref, entries_json, created_at)
+      VALUES(?, ?, ?, ?, ?, ?, ?) ON CONFLICT(workspace_id, id) DO UPDATE SET name=excluded.name,
+        source_type=excluded.source_type, source_ref=excluded.source_ref, entries_json=excluded.entries_json`)
+      .run(scopeMap.workspaceId, scopeMap.id, scopeMap.name, scopeMap.sourceType, scopeMap.sourceRef ?? null,
+        json(scopeMap.entries), scopeMap.createdAt);
+  }
+
+  listInfraTokenProfiles(workspaceId: string, profileId?: string): InfraTokenProfile[] {
+    const rows = (profileId
+      ? this.db.prepare('SELECT token_json FROM infra_token_profiles WHERE workspace_id=? AND profile_id=? ORDER BY name').all(workspaceId, profileId)
+      : this.db.prepare('SELECT token_json FROM infra_token_profiles WHERE workspace_id=? ORDER BY name').all(workspaceId)) as Array<{ token_json: string }>;
+    return rows.map((row) => JSON.parse(row.token_json) as InfraTokenProfile);
+  }
+
+  saveInfraTokenProfile(token: InfraTokenProfile): void {
+    this.db.prepare(`INSERT INTO infra_token_profiles(workspace_id, id, profile_id, name, token_json) VALUES(?, ?, ?, ?, ?)
+      ON CONFLICT(workspace_id, id) DO UPDATE SET profile_id=excluded.profile_id, name=excluded.name, token_json=excluded.token_json`)
+      .run(token.workspaceId, token.id, token.profileId, token.name, json(token));
+  }
+
+  deleteInfraTokenProfile(workspaceId: string, tokenId: string): void {
+    this.db.prepare('DELETE FROM infra_token_profiles WHERE workspace_id=? AND id=?').run(workspaceId, tokenId);
+  }
+
+  listInfraScenarios(workspaceId: string): InfraScenario[] {
+    const rows = this.db.prepare('SELECT scenario_json FROM infra_scenarios WHERE workspace_id=? ORDER BY updated_at DESC').all(workspaceId) as Array<{ scenario_json: string }>;
+    return rows.map((row) => JSON.parse(row.scenario_json) as InfraScenario);
+  }
+
+  saveInfraScenario(scenario: InfraScenario): void {
+    this.db.prepare(`INSERT INTO infra_scenarios(workspace_id, id, name, scenario_json, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?)
+      ON CONFLICT(workspace_id, id) DO UPDATE SET name=excluded.name, scenario_json=excluded.scenario_json, updated_at=excluded.updated_at`)
+      .run(scenario.workspaceId, scenario.id, scenario.name, json(scenario), scenario.createdAt, scenario.updatedAt);
+  }
+
+  saveInfraSimulationRun(run: InfraSimulationRun): void {
+    this.db.prepare(`INSERT INTO infra_simulation_runs(workspace_id, id, profile_id, compare_profile_id, mode, scenario_id, result_json, created_at)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?)`).run(run.workspaceId, run.id, run.profileId, run.compareProfileId ?? null,
+      run.mode ?? null, run.scenarioId, json(run.result), run.createdAt);
+  }
+
+  listInfraSimulationRuns(workspaceId: string, limit = 50): InfraSimulationRun[] {
+    const rows = this.db.prepare(`SELECT id, workspace_id, profile_id, compare_profile_id, mode, scenario_id, result_json, created_at
+      FROM infra_simulation_runs WHERE workspace_id=? ORDER BY created_at DESC LIMIT ?`).all(workspaceId, Math.max(1, Math.min(200, limit))) as Array<Record<string, string | null>>;
+    return rows.map((row) => ({ id: row.id!, workspaceId: row.workspace_id!, profileId: row.profile_id!,
+      ...(row.compare_profile_id ? { compareProfileId: row.compare_profile_id } : {}),
+      ...(row.mode ? { mode: row.mode as InfraSimulationRun['mode'] } : {}), scenarioId: row.scenario_id!,
+      result: parseJson(row.result_json, {} as InfraSimulationRun['result']), createdAt: row.created_at! }));
+  }
+
+  loadInfraSimulatorSettings(workspaceId: string): InfraSimulatorSettings {
+    const row = this.db.prepare('SELECT settings_json FROM infra_simulator_settings WHERE workspace_id=?').get(workspaceId) as { settings_json: string } | undefined;
+    return row ? { toolboxCollapsed: false, inspectorCollapsed: false, toolboxWidth: 194, inspectorWidth: 380, ...(JSON.parse(row.settings_json) as InfraSimulatorSettings) } : { compareMode: 'old-flow-new-config', displayMode: 'name', toolboxCollapsed: false, inspectorCollapsed: false, toolboxWidth: 194, inspectorWidth: 380 };
+  }
+
+  saveInfraSimulatorSettings(workspaceId: string, settings: InfraSimulatorSettings): void {
+    this.db.prepare(`INSERT INTO infra_simulator_settings(workspace_id, settings_json) VALUES(?, ?)
+      ON CONFLICT(workspace_id) DO UPDATE SET settings_json=excluded.settings_json`).run(workspaceId, json(settings));
   }
 
   loadMappingColumnPrefs(legacy?: Record<string, string[]>): Record<string, string[]> {

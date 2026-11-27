@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import type { AppConfig, ConfigField, Workspace } from '../../core/types.js';
+import type { AppConfig, ConfigField, KubeContext, KubeContextSettings, NotificationCategory, NotificationPreferences, Workspace } from '../../core/types.js';
 import { CONFIG_LABELS } from '../../core/types.js';
 
 interface ConfigDialogProps {
@@ -14,6 +14,8 @@ interface ConfigDialogProps {
   activeWorkspaceId?: string | null;
   onEditWorkspace?: (workspace: Workspace) => void;
   onDeleteWorkspace?: (workspace: Workspace) => Promise<void>;
+  notificationPreferences: NotificationPreferences;
+  onNotificationPreferencesChange: (preferences: NotificationPreferences) => Promise<void> | void;
 }
 
 type ConfigTab = 'workspace' | 'git' | 'jira' | 'ai' | 'appearance' | 'notifications' | 'shortcuts' | 'advanced';
@@ -81,7 +83,7 @@ const DROPDOWN_OPTIONS: Partial<Record<ConfigField, { value: string; label: stri
   ],
 };
 
-export function ConfigDialog({ config, onSave, onClose, onBrowseWorkspace, onCreateWorkspace, onDuplicateWorkspace, workspaces = [], activeWorkspaceId, onEditWorkspace, onDeleteWorkspace, fullPage = false }: ConfigDialogProps) {
+export function ConfigDialog({ config, onSave, onClose, onBrowseWorkspace, onCreateWorkspace, onDuplicateWorkspace, workspaces = [], activeWorkspaceId, onEditWorkspace, onDeleteWorkspace, notificationPreferences, onNotificationPreferencesChange, fullPage = false }: ConfigDialogProps) {
   const [form, setForm] = useState<AppConfig>({ ...config });
   const [activeTab, setActiveTab] = useState<ConfigTab>('workspace');
   const [saving, setSaving] = useState(false);
@@ -89,6 +91,40 @@ export function ConfigDialog({ config, onSave, onClose, onBrowseWorkspace, onCre
   const [deleteError, setDeleteError] = useState('');
   const [deleting, setDeleting] = useState(false);
   const [visibleFields, setVisibleFields] = useState<Set<ConfigField>>(new Set());
+  const [notificationContexts, setNotificationContexts] = useState<KubeContext[]>([]);
+  const [kubeContextSettings, setKubeContextSettings] = useState<KubeContextSettings>({});
+  const [notificationError, setNotificationError] = useState('');
+  const [databasePath, setDatabasePath] = useState('');
+  const [databasePathError, setDatabasePathError] = useState('');
+  const [databasePathCopied, setDatabasePathCopied] = useState(false);
+
+  React.useEffect(() => {
+    if (activeTab !== 'advanced') return;
+    let live = true;
+    void window.api.getAppInfo().then((info) => {
+      if (!live) return;
+      if (info.databasePath) setDatabasePath(info.databasePath);
+      else setDatabasePathError('Restart DeltaDot to load the database location.');
+    }).catch(() => { if (live) setDatabasePathError('Could not load the database location.'); });
+    return () => { live = false; };
+  }, [activeTab]);
+
+  React.useEffect(() => {
+    if (activeTab !== 'notifications') return;
+    let live = true;
+    void Promise.all([window.api.k8sContexts(), window.api.loadKubeContextSettings()]).then(([contexts, settings]) => {
+      if (!live) return;
+      setNotificationContexts(contexts);
+      setKubeContextSettings(settings);
+    }).catch((error) => { if (live) setNotificationError(error instanceof Error ? error.message : String(error)); });
+    return () => { live = false; };
+  }, [activeTab]);
+
+  const updateNotificationPreferences = async (next: NotificationPreferences) => {
+    setNotificationError('');
+    try { await onNotificationPreferencesChange(next); }
+    catch (error) { setNotificationError(error instanceof Error ? error.message : String(error)); }
+  };
 
   const toggleVisible = (field: ConfigField) => {
     setVisibleFields((prev) => {
@@ -279,8 +315,51 @@ export function ConfigDialog({ config, onSave, onClose, onBrowseWorkspace, onCre
       ];
       return <div className="settings-info-card"><div>Shortcuts are global and remain active even when their hints are hidden from the footer.</div><div className="settings-shortcut-grid">{shortcuts.map(([key, label]) => <div className="settings-shortcut" key={key}><kbd>{key}</kbd><span>{label}</span></div>)}</div></div>;
     }
-    if (activeTab === 'notifications' || activeTab === 'advanced') {
-      return <div className="settings-info-card">This settings section is reserved for future preferences. Existing behavior remains unchanged.</div>;
+    if (activeTab === 'notifications') {
+      const notificationsAvailable = typeof window.api.saveNotificationPreferences === 'function';
+      const categories: Array<{ id: NotificationCategory; label: string; description: string }> = [
+        { id: 'repositories', label: 'Repositories', description: 'Sync completion and failures.' },
+        { id: 'prs', label: 'Pull requests', description: 'PR refresh failures.' },
+        { id: 'kubernetes', label: 'Kubernetes', description: 'Kubernetes action results for selected contexts.' },
+        { id: 'mapping', label: 'Mapping', description: 'Mapping report results and detected sync changes.' },
+      ];
+      const availableContexts = notificationContexts.filter((context) => kubeContextSettings[context.name]?.enabled !== false);
+      return <section className="settings-notifications" aria-label="Notification preferences">
+        <div className="settings-info-card">Choose which in-app notifications DeltaDot stores and shows in the header.</div>
+        {!notificationsAvailable && <p className="settings-workspace-error" role="alert">Restart DeltaDot to enable notification settings.</p>}
+        {categories.map((category) => <label className="settings-notification-row" key={category.id}>
+          <span><strong>{category.label}</strong><small>{category.description}</small></span>
+          <input type="checkbox" disabled={!notificationsAvailable} checked={notificationPreferences.categories[category.id]} onChange={(event) => void updateNotificationPreferences({ ...notificationPreferences, categories: { ...notificationPreferences.categories, [category.id]: event.target.checked } })} aria-label={`Enable ${category.label} notifications`} />
+        </label>)}
+        <div className="settings-notification-contexts">
+          <div><strong>Kubernetes contexts</strong><small>Only selected, enabled contexts are checked for action completion.</small></div>
+          {notificationContexts.length === 0 ? <p>No Kubernetes contexts found.</p> : notificationContexts.map((context) => {
+            const enabled = kubeContextSettings[context.name]?.enabled !== false;
+            const checked = notificationPreferences.kubeContexts.includes(context.name);
+            return <label className={`settings-notification-context${enabled ? '' : ' is-disabled'}`} key={context.name}>
+              <span><strong>{kubeContextSettings[context.name]?.displayName || context.name}</strong><small>{enabled ? context.cluster : 'Enable this context in Kubernetes settings first.'}</small></span>
+              <input type="checkbox" checked={checked && enabled} disabled={!notificationsAvailable || !enabled || !notificationPreferences.categories.kubernetes} onChange={(event) => {
+                const kubeContexts = event.target.checked
+                  ? [...new Set([...notificationPreferences.kubeContexts, context.name])]
+                  : notificationPreferences.kubeContexts.filter((name) => name !== context.name);
+                void updateNotificationPreferences({ ...notificationPreferences, kubeContexts });
+              }} aria-label={`Enable notifications for ${context.name}`} />
+            </label>;
+          })}
+          {availableContexts.length === 0 && notificationContexts.length > 0 && <p>Enable a Kubernetes context in the Kubernetes context menu to select it here.</p>}
+        </div>
+        {notificationError && <p className="settings-workspace-error" role="alert">{notificationError}</p>}
+      </section>;
+    }
+    if (activeTab === 'advanced') {
+      return <section className="settings-database" aria-label="Database location">
+        <h3>Database location</h3>
+        <p>DeltaDot stores its data in this local SQLite database.</p>
+        {databasePath ? <div className="settings-database-card"><div className="settings-database-details"><span>SQLite database</span><code>{databasePath}</code></div><button type="button" className="btn btn-outline btn-sm settings-database-copy" onClick={() => {
+          void navigator.clipboard.writeText(databasePath).then(() => { setDatabasePathCopied(true); setDatabasePathError(''); }).catch(() => setDatabasePathError('Could not copy the database path.'));
+        }}>{databasePathCopied ? 'Copied' : 'Copy path'}</button></div> : !databasePathError && <p>Loading database location…</p>}
+        {databasePathError && <p className="settings-workspace-error" role="alert">{databasePathError}</p>}
+      </section>;
     }
     return null;
   };
