@@ -2,7 +2,10 @@ import { app, BrowserWindow, ipcMain, shell, dialog, net } from 'electron';
 import { join, dirname, resolve, basename, relative, isAbsolute } from 'path';
 import { fileURLToPath } from 'url';
 import { execFileSync } from 'child_process';
-import { writeFile, mkdtemp, rename, rm, lstat, realpath } from 'fs/promises';
+import { writeFile, readFile, mkdtemp, rename, rm, lstat, realpath } from 'fs/promises';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
+import { randomUUID } from 'crypto';
 import {
   loadGlobalConfig,
   saveGlobalConfig,
@@ -27,10 +30,11 @@ import { getRemoteUrl, getCompareUrl, getPRsUrl, getCommitUrl } from '../core/re
 import { getRemoteOwnerRepo, fetchPRs, fetchPRDetail, createPRComment, approvePR, detectProviderFromRemote } from '../core/pr.js';
 import { fetchJiraIssue, extractJiraIssueKey } from '../core/services/tasks/jira.js';
 import { fetchAIReview, streamAIReview } from '../core/services/ai/review.js';
-import { getKubeContexts, getKubeNamespaces, getKubeDeployments, getKubeDeploymentDetail, getKubeDeploymentPods, getKubePodLogs, streamKubePodLogs, getKubeResources, restartKubeDeployment, restartAllKubeDeployments, deleteKubeJob, deleteKubeResource, describeKubeResource } from '../core/k8s.js';
+import { getKubeContexts, getKubeNamespaces, getKubeDeployments, getKubeDeploymentDetail, getKubeResourceExists, getKubeDeploymentPods, getKubePodLogs, streamKubePodLogs, getKubeResources, restartKubeDeployment, restartAllKubeDeployments, deleteKubeJob, deleteKubeResource, describeKubeResource } from '../core/k8s.js';
 import { loadKubeContextSettings, saveKubeContextSettings } from '../core/kube-context-settings.js';
 import { database, initializeDatabase } from '../core/sqlite-storage.js';
-import type { AppConfig, RepoState, CacheFile, Provider, ThemeMode, Workspace, KubeResourceKind, KubeContextSettings, ForceFetchPreflight } from '../core/types.js';
+import type { AppConfig, AppNotification, RepoState, CacheFile, Provider, ThemeMode, Workspace, KubeResourceKind, KubeContextSettings, ForceFetchPreflight, InfraProfile, InfraScopeMap, InfraSimulationRun, InfraSimulatorSettings, InfraTokenProfile, InfraScenario, NotificationOperation, NotificationPreferences } from '../core/types.js';
+import { parseInfraScopeMapJson } from '../core/infra-scope-map.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -48,6 +52,116 @@ process.on('uncaughtException', (error) => {
 });
 
 const isDev = process.env.NODE_ENV === 'development' || process.argv.includes('--dev');
+let notificationPollInFlight = false;
+
+function kubeResourceLabel(kind: string): string {
+  const labels: Record<string, string> = {
+    pods: 'Pod', deployments: 'Deployment', configmaps: 'ConfigMap', secrets: 'Secret',
+    services: 'Service', statefulsets: 'StatefulSet', daemonsets: 'DaemonSet',
+    ingresses: 'Ingress', jobs: 'Job', cronjobs: 'CronJob', nodes: 'Node',
+  };
+  return labels[kind] ?? 'Resource';
+}
+
+function emitNotificationDataChanged(): void {
+  mainWindow?.webContents.send('notification-data-changed');
+}
+
+function notificationAllowed(category: AppNotification['category'], context?: string): boolean {
+  const preferences = database().loadNotificationPreferences();
+  if (!preferences.categories[category]) return false;
+  if (category !== 'kubernetes') return true;
+  if (!context || !preferences.kubeContexts.includes(context)) return false;
+  return database().loadKubeContextSettings()[context]?.enabled !== false;
+}
+
+function persistNotification(category: AppNotification['category'], title: string, message: string,
+  destination: AppNotification['destination'], operationId?: string, requestedAt?: string): void {
+  if (!notificationAllowed(category, category === 'kubernetes' ? (destination as Extract<AppNotification['destination'], { view: 'k8s' }>).context : undefined)) return;
+  database().addNotification({ id: randomUUID(), category, title, message, createdAt: new Date().toISOString(), ...(requestedAt ? { requestedAt } : {}), readAt: null, destination }, operationId);
+  emitNotificationDataChanged();
+}
+
+async function pollNotificationOperations(): Promise<void> {
+  if (notificationPollInFlight) return;
+  notificationPollInFlight = true;
+  try {
+    const pending = database().listPendingNotificationOperations();
+    if (pending.length === 0) return;
+    const availableContexts = new Set((await getKubeContexts()).map((context) => context.name));
+    for (const operation of pending) {
+      if (!availableContexts.has(operation.context) || !notificationAllowed(operation.category, operation.context)) continue;
+      let complete = false;
+      let failure = '';
+      try {
+        if (operation.kind === 'kube-delete') {
+          complete = !(await getKubeResourceExists(operation.context, operation.namespace, operation.resourceKind, operation.resourceName));
+        } else {
+          const detail = await getKubeDeploymentDetail(operation.context, operation.namespace, operation.resourceName);
+          const restartedAt = detail.annotations['kubectl.kubernetes.io/restartedAt'] ?? '';
+          const ready = detail.ready >= detail.replicas && detail.available >= detail.replicas && detail.updated >= detail.replicas;
+          complete = restartedAt !== (operation.baselineUpdatedAt ?? '') && ready;
+          const stalled = detail.conditions.some((condition) => condition.type === 'Progressing' && condition.status === 'False' && condition.reason === 'ProgressDeadlineExceeded');
+          if (stalled) failure = 'The deployment rollout exceeded its progress deadline.';
+        }
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        if (/404|not found/i.test(detail) && operation.kind === 'kube-delete') complete = true;
+        else if (/404|not found/i.test(detail) && operation.kind === 'kube-restart') failure = 'The deployment no longer exists.';
+        else if (Date.now() - new Date(operation.createdAt).getTime() > 30 * 60 * 1000) failure = `Could not confirm the action: ${detail}`;
+      }
+      if (!complete && !failure && Date.now() - new Date(operation.createdAt).getTime() > 30 * 60 * 1000) failure = 'Timed out while waiting for Kubernetes to finish the action.';
+      if (!complete && !failure) continue;
+      const status = complete ? 'completed' : 'failed';
+      database().updateNotificationOperation(operation.id, status, failure || undefined);
+      const label = kubeResourceLabel(operation.resourceKind);
+      const action = operation.kind === 'kube-delete' ? 'deletion' : 'restart';
+      const title = complete ? `${label} ${operation.kind === 'kube-delete' ? 'deleted' : 'restarted'}` : `${label} ${action} not confirmed`;
+      const resource = operation.namespace ? `${operation.namespace}/${operation.resourceName}` : operation.resourceName;
+      persistNotification('kubernetes', title,
+        complete ? `${resource} in ${operation.context} ${operation.kind === 'kube-delete' ? 'was deleted' : 'finished restarting'}.`
+          : `${resource} in ${operation.context}: ${failure}`,
+        { view: 'k8s', context: operation.context, namespace: operation.namespace, resourceName: operation.resourceName, resourceKind: operation.resourceKind as KubeResourceKind }, operation.id);
+    }
+  } finally {
+    notificationPollInFlight = false;
+  }
+}
+
+function isPrivateAddress(address: string): boolean {
+  const normalized = address.toLowerCase();
+  if (normalized.startsWith('::ffff:')) return isPrivateAddress(normalized.slice(7));
+  if (normalized.includes(':')) return normalized === '::' || normalized === '::1'
+    || normalized.startsWith('fc') || normalized.startsWith('fd') || normalized.startsWith('fe8')
+    || normalized.startsWith('fe9') || normalized.startsWith('fea') || normalized.startsWith('feb')
+    || normalized.startsWith('ff') || normalized.startsWith('2001:db8');
+  const octets = normalized.split('.').map(Number);
+  if (octets.length !== 4 || octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return true;
+  const [a, b] = octets as [number, number, number, number];
+  return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224;
+}
+
+async function fetchScopeMapSource(rawUrl: string): Promise<{ name: string; sourceRef: string; entries: ReturnType<typeof parseInfraScopeMapJson> }> {
+  const url = new URL(rawUrl);
+  if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Scope map URLs must use HTTPS and must not contain credentials.');
+  if (url.hostname === 'localhost' || url.hostname.endsWith('.local')) throw new Error('Local network URLs cannot be used as scope map sources.');
+  const addresses = isIP(url.hostname) ? [{ address: url.hostname }] : await lookup(url.hostname, { all: true, verbatim: true });
+  if (!addresses.length || addresses.some((entry) => isPrivateAddress(entry.address))) throw new Error('Scope map URL must resolve to a public host.');
+  const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(10000) });
+  if (!response.ok) throw new Error(`Scope map request failed with HTTP ${response.status}.`);
+  const declaredSize = Number(response.headers.get('content-length') ?? 0);
+  if (declaredSize > 1_000_000) throw new Error('Scope map JSON is larger than 1 MB.');
+  const body = await response.text();
+  if (new TextEncoder().encode(body).byteLength > 1_000_000) throw new Error('Scope map JSON is larger than 1 MB.');
+  const entries = parseInfraScopeMapJson(body);
+  return { name: decodeURIComponent(url.pathname.split('/').filter(Boolean).at(-1) || url.hostname).replace(/\.json$/i, ''), sourceRef: url.toString(), entries };
+}
+
+function parseScopeMapFile(name: string, sourceRef: string, content: string) {
+  if (new TextEncoder().encode(content).byteLength > 1_000_000) throw new Error('Scope map JSON is larger than 1 MB.');
+  return { name: name.replace(/\.json$/i, ''), sourceRef, entries: parseInfraScopeMapJson(content) };
+}
 
 // ─── Window ────────────────────────────────────────────────────────────────
 
@@ -101,6 +215,7 @@ let currentCache: CacheFile | null = null;
 ipcMain.handle('get-app-info', () => ({
   version: app.getVersion(),
   name: app.getName(),
+  databasePath: database().databasePath,
 }));
 
 ipcMain.handle('initialize', async (_event, cliArgs: Partial<AppConfig>) => {
@@ -220,6 +335,29 @@ ipcMain.handle('save-current-mapping-report', async (_event, workspaceId: string
   database().saveCurrentReport(workspaceId, report);
 });
 
+ipcMain.handle('infra-list-profiles', (_event, workspaceId: string) => database().listInfraProfiles(workspaceId));
+ipcMain.handle('infra-save-profile', (_event, profile: InfraProfile) => database().saveInfraProfile(profile));
+ipcMain.handle('infra-delete-profile', (_event, workspaceId: string, profileId: string) => database().deleteInfraProfile(workspaceId, profileId));
+ipcMain.handle('infra-list-scope-maps', (_event, workspaceId: string) => database().listInfraScopeMaps(workspaceId));
+ipcMain.handle('infra-save-scope-map', (_event, scopeMap: InfraScopeMap) => database().saveInfraScopeMap(scopeMap));
+ipcMain.handle('infra-import-scope-map-file', async () => {
+  const options = { properties: ['openFile'] as Array<'openFile'>, filters: [{ name: 'JSON scope map', extensions: ['json'] }] };
+  const selection = mainWindow ? await dialog.showOpenDialog(mainWindow, options) : await dialog.showOpenDialog(options);
+  if (selection.canceled || !selection.filePaths[0]) return null;
+  const filePath = selection.filePaths[0];
+  return parseScopeMapFile(basename(filePath), filePath, await readFile(filePath, 'utf8'));
+});
+ipcMain.handle('infra-import-scope-map-url', (_event, url: string) => fetchScopeMapSource(url));
+ipcMain.handle('infra-list-token-profiles', (_event, workspaceId: string, profileId?: string) => database().listInfraTokenProfiles(workspaceId, profileId));
+ipcMain.handle('infra-save-token-profile', (_event, token: InfraTokenProfile) => database().saveInfraTokenProfile(token));
+ipcMain.handle('infra-delete-token-profile', (_event, workspaceId: string, tokenId: string) => database().deleteInfraTokenProfile(workspaceId, tokenId));
+ipcMain.handle('infra-list-scenarios', (_event, workspaceId: string) => database().listInfraScenarios(workspaceId));
+ipcMain.handle('infra-save-scenario', (_event, scenario: InfraScenario) => database().saveInfraScenario(scenario));
+ipcMain.handle('infra-save-run', (_event, run: InfraSimulationRun) => database().saveInfraSimulationRun(run));
+ipcMain.handle('infra-list-runs', (_event, workspaceId: string, limit?: number) => database().listInfraSimulationRuns(workspaceId, limit));
+ipcMain.handle('infra-load-settings', (_event, workspaceId: string) => database().loadInfraSimulatorSettings(workspaceId));
+ipcMain.handle('infra-save-settings', (_event, workspaceId: string, settings: InfraSimulatorSettings) => database().saveInfraSimulatorSettings(workspaceId, settings));
+
 ipcMain.handle('load-mapping-column-prefs', async (_event, legacy?: Record<string, string[]>) => {
   return database().loadMappingColumnPrefs(legacy);
 });
@@ -235,6 +373,27 @@ ipcMain.handle('load-config', async () => {
 ipcMain.handle('save-config', async (_event, cfg: AppConfig) => {
   currentConfig = cfg;
   await saveGlobalConfig(cfg);
+});
+
+ipcMain.handle('load-notification-preferences', () => database().loadNotificationPreferences());
+ipcMain.handle('save-notification-preferences', (_event, preferences: NotificationPreferences) => {
+  database().saveNotificationPreferences(preferences);
+  void pollNotificationOperations();
+});
+ipcMain.handle('list-notifications', () => database().listNotifications());
+ipcMain.handle('create-notification', (_event, notification: AppNotification) => {
+  persistNotification(notification.category, notification.title, notification.message, notification.destination, undefined, notification.requestedAt);
+  return database().listNotifications();
+});
+ipcMain.handle('mark-notification-read', (_event, id: string) => {
+  database().markNotificationRead(id);
+  emitNotificationDataChanged();
+  return database().listNotifications();
+});
+ipcMain.handle('mark-all-notifications-read', () => {
+  database().markAllNotificationsRead();
+  emitNotificationDataChanged();
+  return database().listNotifications();
 });
 
 ipcMain.handle('get-config', () => currentConfig);
@@ -420,8 +579,8 @@ ipcMain.handle('k8s-contexts', async () => {
 
 ipcMain.handle('k8s-context-settings', async () => loadKubeContextSettings());
 
-ipcMain.handle('save-k8s-context-settings', async (_event, settings: KubeContextSettings) => {
-  await saveKubeContextSettings(settings);
+ipcMain.handle('save-k8s-context-settings', async (_event, contextName: string, setting: KubeContextSettings[string]) => {
+  await saveKubeContextSettings(contextName, setting);
 });
 
 ipcMain.handle('k8s-namespaces', async (_event, contextName: string) => {
@@ -482,11 +641,43 @@ ipcMain.handle('save-k8s-logs', async (_event, filename: string, content: string
 });
 
 ipcMain.handle('k8s-restart-deployment', async (_event, contextName: string, namespace: string, name: string) => {
-  return restartKubeDeployment(contextName, namespace, name);
+  const track = notificationAllowed('kubernetes', contextName);
+  const requestedAt = new Date().toISOString();
+  try {
+    const result = await restartKubeDeployment(contextName, namespace, name);
+    if (track) database().addNotificationOperation({ id: randomUUID(), category: 'kubernetes', kind: 'kube-restart', status: 'pending', context: contextName, namespace, resourceKind: 'deployments', resourceName: name, baselineUpdatedAt: result.baselineUpdatedAt, createdAt: requestedAt });
+    return result;
+  } catch (error) {
+    const operationId = track ? randomUUID() : undefined;
+    if (operationId) database().addNotificationOperation({ id: operationId, category: 'kubernetes', kind: 'kube-restart', status: 'failed', context: contextName, namespace, resourceKind: 'deployments', resourceName: name, createdAt: requestedAt, error: error instanceof Error ? error.message : String(error) });
+    persistNotification('kubernetes', 'Deployment restart failed', `Could not restart ${namespace}/${name} in ${contextName}: ${error instanceof Error ? error.message : String(error)}`, { view: 'k8s', context: contextName, namespace, resourceName: name, resourceKind: 'deployments' }, operationId);
+    throw error;
+  }
 });
 
 ipcMain.handle('k8s-restart-all-deployments', async (_event, contextName: string, namespace: string) => {
-  return restartAllKubeDeployments(contextName, namespace);
+  const track = notificationAllowed('kubernetes', contextName);
+  const requestedAt = new Date().toISOString();
+  try {
+    const result = await restartAllKubeDeployments(contextName, namespace);
+    if (track) for (const target of result.targets) database().addNotificationOperation({
+      id: randomUUID(), category: 'kubernetes', kind: 'kube-restart', status: 'pending', context: contextName,
+      namespace: target.namespace, resourceKind: 'deployments', resourceName: target.name,
+      baselineUpdatedAt: target.baselineUpdatedAt, createdAt: requestedAt,
+    });
+    if (track) for (const failure of result.failures) {
+      const operationId = randomUUID();
+      const message = `Could not restart deployment ${failure.namespace}/${failure.name}: ${failure.error}`;
+      database().addNotificationOperation({ id: operationId, category: 'kubernetes', kind: 'kube-restart', status: 'failed', context: contextName, namespace: failure.namespace, resourceKind: 'deployments', resourceName: failure.name, createdAt: requestedAt, error: failure.error });
+      persistNotification('kubernetes', 'Deployment restart failed', `${message} (${contextName})`, { view: 'k8s', context: contextName, namespace: failure.namespace, resourceName: failure.name, resourceKind: 'deployments' }, operationId);
+    }
+    return result;
+  } catch (error) {
+    const operationId = track ? randomUUID() : undefined;
+    if (operationId) database().addNotificationOperation({ id: operationId, category: 'kubernetes', kind: 'kube-restart', status: 'failed', context: contextName, namespace, resourceKind: 'deployments', resourceName: '*', createdAt: requestedAt, error: error instanceof Error ? error.message : String(error) });
+    persistNotification('kubernetes', 'Restart all deployments failed', `Could not restart deployments in ${contextName}/${namespace}: ${error instanceof Error ? error.message : String(error)}`, { view: 'k8s', context: contextName, namespace }, operationId);
+    throw error;
+  }
 });
 
 ipcMain.handle('k8s-delete-job', async (_event, contextName: string, namespace: string, name: string) => {
@@ -494,7 +685,19 @@ ipcMain.handle('k8s-delete-job', async (_event, contextName: string, namespace: 
 });
 
 ipcMain.handle('k8s-delete-resource', async (_event, contextName: string, namespace: string, kind: KubeResourceKind, name: string) => {
-  return deleteKubeResource(contextName, namespace, kind, name);
+  const track = notificationAllowed('kubernetes', contextName);
+  const requestedAt = new Date().toISOString();
+  try {
+    await deleteKubeResource(contextName, namespace, kind, name);
+  } catch (error) {
+    const operationId = track ? randomUUID() : undefined;
+    if (operationId) database().addNotificationOperation({ id: operationId, category: 'kubernetes', kind: 'kube-delete', status: 'failed', context: contextName, namespace, resourceKind: kind, resourceName: name, createdAt: requestedAt, error: error instanceof Error ? error.message : String(error) });
+    persistNotification('kubernetes', `${kubeResourceLabel(kind)} deletion failed`, `Could not delete ${namespace ? `${namespace}/` : ''}${name} in ${contextName}: ${error instanceof Error ? error.message : String(error)}`, { view: 'k8s', context: contextName, namespace, resourceName: name, resourceKind: kind }, operationId);
+    throw error;
+  }
+  if (track) {
+    database().addNotificationOperation({ id: randomUUID(), category: 'kubernetes', kind: 'kube-delete', status: 'pending', context: contextName, namespace, resourceKind: kind, resourceName: name, createdAt: requestedAt });
+  }
 });
 
 ipcMain.handle('k8s-describe-resource', async (_event, contextName: string, namespace: string, kind: KubeResourceKind, name: string) => {
@@ -610,6 +813,7 @@ app.whenReady().then(() => {
     return;
   }
   createWindow();
+  setInterval(() => { void pollNotificationOperations(); }, 5000);
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

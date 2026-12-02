@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import type { AppConfig, RepoState, View, CommitDetail, PR, PRDetail, JiraIssue, ConfigField, ThemeMode, Workspace, Provider, KubeContext, KubeContextSettings, KubeDeploymentSummary, KubeDeploymentDetail, KubeContextTab, KubeWorkloadTab, KubeCompareTab, KubeResourceKind, DeploymentMappingTab, BranchPair } from '../core/types.js';
+import type { AppConfig, AppNotification, NotificationCategory, NotificationPreferences, NotificationDestination, RepoState, View, CommitDetail, PR, PRDetail, JiraIssue, ConfigField, ThemeMode, Workspace, Provider, KubeContext, KubeContextSettings, KubeDeploymentSummary, KubeDeploymentDetail, KubeContextTab, KubeWorkloadTab, KubeCompareTab, KubeResourceKind, DeploymentMappingTab, BranchPair } from '../core/types.js';
 import type { KubeActivityEntry } from './components/dashboard/types.js';
 import { summarizeKubePods } from '../core/k8s-compare.js';
 import { nextBranchPair, workspaceNeedsInitialSync } from '../core/workspace-cache.js';
@@ -27,6 +27,8 @@ import { RepoPRInspector, type RepoPRInspectorTab } from './components/RepoPRIns
 import { CommitFilterControls, RepoCommitInspector, type RepoCommitInspectorTab } from './components/RepoCommitInspector';
 import { RepoInspector, type RepoInspectorTab } from './components/RepoInspector';
 import { MappingView } from './components/MappingView';
+import { NotificationsView } from './components/NotificationsView';
+import { InfrastructureSimulator } from './components/InfrastructureSimulator';
 
 const PR_PAGE_SIZE = 10;
 type PRPagination = { page: number; hasMore: boolean };
@@ -134,6 +136,7 @@ export function App() {
   const [repos, setRepos] = useState<RepoState[]>([]);
   const [repoPaths, setRepoPaths] = useState<string[]>([]);
   const [view, setView] = useState<View>('list');
+  const notificationReturnViewRef = useRef<View>('list');
   const [mappingEditing, setMappingEditing] = useState(false);
   const [selectedRepo, setSelectedRepo] = useState(0);
   const [selectedCommit, setSelectedCommit] = useState(0);
@@ -169,6 +172,52 @@ export function App() {
 
   // Config dialog
   const [showConfig, setShowConfig] = useState(false);
+  const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = { categories: { repositories: true, prs: true, kubernetes: true, mapping: true }, kubeContexts: [] };
+  const [notificationPreferences, setNotificationPreferences] = useState<NotificationPreferences>(DEFAULT_NOTIFICATION_PREFERENCES);
+  const notificationPreferencesRef = useRef(notificationPreferences);
+  notificationPreferencesRef.current = notificationPreferences;
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [notificationMappingTabId, setNotificationMappingTabId] = useState('');
+  const unreadNotificationCount = notifications.reduce((count, notification) => count + (notification.readAt ? 0 : 1), 0);
+
+  useEffect(() => {
+    // During development the renderer can reload before Electron's preload is restarted.
+    if (typeof window.api?.loadNotificationPreferences !== 'function'
+      || typeof window.api?.listNotifications !== 'function'
+      || typeof window.api?.onNotificationDataChanged !== 'function') return;
+    let live = true;
+    void Promise.all([window.api.loadNotificationPreferences(), window.api.listNotifications()]).then(([preferences, savedNotifications]) => {
+      if (!live) return;
+      setNotificationPreferences(preferences);
+      setNotifications(savedNotifications);
+    }).catch(() => undefined);
+    const unsubscribe = window.api.onNotificationDataChanged(() => {
+      void window.api.listNotifications().then((items) => { if (live) setNotifications(items); }).catch(() => undefined);
+    });
+    return () => { live = false; unsubscribe(); };
+  }, []);
+
+  const saveNotificationPreferences = useCallback(async (preferences: NotificationPreferences) => {
+    const previous = notificationPreferencesRef.current;
+    notificationPreferencesRef.current = preferences;
+    setNotificationPreferences(preferences);
+    try { await window.api.saveNotificationPreferences(preferences); }
+    catch (error) { notificationPreferencesRef.current = previous; setNotificationPreferences(previous); throw error; }
+  }, []);
+
+  const createAppNotification = useCallback(async (category: NotificationCategory, title: string, message: string, destination: NotificationDestination, requestedAt?: string) => {
+    if (!notificationPreferencesRef.current.categories[category]) return;
+    try { setNotifications(await window.api.createNotification({ id: crypto.randomUUID(), category, title, message, createdAt: new Date().toISOString(), ...(requestedAt ? { requestedAt } : {}), readAt: null, destination })); }
+    catch { /* Notification persistence must not interrupt the operation. */ }
+  }, []);
+
+  const markNotificationRead = useCallback(async (id: string) => {
+    try { setNotifications(await window.api.markNotificationRead(id)); } catch { /* Keep the current list visible. */ }
+  }, []);
+
+  const markAllNotificationsRead = useCallback(async () => {
+    try { setNotifications(await window.api.markAllNotificationsRead()); } catch { /* Keep the current list visible. */ }
+  }, []);
 
   // Clone dialog
   const [showCloneDialog, setShowCloneDialog] = useState(false);
@@ -565,6 +614,7 @@ export function App() {
 
   // Sync all repos with given config directly (bypasses stale closure in syncAll)
   const syncOneRepoDirect = useCallback(async (paths: string[], config: AppConfig) => {
+    const requestedAt = new Date().toISOString();
     const generation = workspaceGenerationRef.current;
     setIsSyncing(true);
     setSyncProgress({ done: 0, total: paths.length });
@@ -589,10 +639,13 @@ export function App() {
     }
     setLastSync(new Date().toISOString());
     setIsSyncing(false);
+    const failed = results.filter((result) => result.status === 'error');
+    if (failed.length) await createAppNotification('repositories', 'Repository sync failed', `${failed.length} repo${failed.length === 1 ? '' : 's'} failed: ${failed.map((repo) => repo.name).join(', ')}`, { view: 'list', repoPath: failed[0]?.path }, requestedAt);
+    else await createAppNotification('repositories', 'Repository sync completed', `${results.length} repos synced successfully.`, { view: 'list' }, requestedAt);
     try {
       await window.api.saveCache({ workspace: config.workspace, base: config.base, release: config.release, lastFullSync: new Date().toISOString(), repos: results });
     } catch {}
-  }, []);
+  }, [createAppNotification]);
 
   const updateWorkspace = useCallback(async (ws: Workspace) => {
     setWorkspaces((prev) => prev.map((w) => w.id === ws.id ? ws : w));
@@ -603,9 +656,10 @@ export function App() {
     } catch { /* non-fatal */ }
   }, []);
 
-  const handleChangeView = useCallback(async (newView: 'list' | 'prs' | 'k8s' | 'mapping') => {
+  const handleChangeView = useCallback(async (newView: 'list' | 'prs' | 'k8s' | 'mapping' | 'infrastructure') => {
     setView(newView);
     if (newView === 'mapping') { setMappingEditing(false); return; }
+    if (newView === 'infrastructure') return;
     if (newView !== 'k8s') {
       if (cfg) {
         const updatedCfg = { ...cfg, defaultView: newView };
@@ -747,6 +801,7 @@ export function App() {
     if (!cfg || repoPaths.length === 0 || !workspaceReadyRef.current) return;
     const generation = workspaceGenerationRef.current;
     if (syncRunRef.current === generation) return;
+    const requestedAt = new Date().toISOString();
     syncRunRef.current = generation;
     setIsSyncing(true);
     setSyncProgress({ done: 0, total: repoPaths.length });
@@ -795,6 +850,9 @@ export function App() {
     if (generation !== workspaceGenerationRef.current) return;
     setLastSync(new Date().toISOString());
     setIsSyncing(false);
+    const failed = results.filter((result) => result.status === 'error');
+    if (failed.length) await createAppNotification('repositories', 'Repository sync failed', `${failed.length} repo${failed.length === 1 ? '' : 's'} failed: ${failed.map((repo) => repo.name).join(', ')}`, { view: 'list', repoPath: failed[0]?.path }, requestedAt);
+    else await createAppNotification('repositories', 'Repository sync completed', `${results.length} repos synced successfully.`, { view: 'list' }, requestedAt);
 
     try {
       await window.api.saveCache({
@@ -807,15 +865,18 @@ export function App() {
       });
     } catch { /* non-fatal */ }
     finally { if (syncRunRef.current === generation) syncRunRef.current = null; }
-  }, [cfg, repoPaths, prs]);
+  }, [cfg, repoPaths, prs, createAppNotification]);
 
   const syncOne = useCallback(async (repoPath: string, fetchMode: 'all' | 'origin' = 'all') => {
     if (!cfg) return;
+    const requestedAt = new Date().toISOString();
     const generation = workspaceGenerationRef.current;
     try {
       const result = await window.api.syncOneRepo(repoPath, cfg.base, cfg.release, fetchMode);
       if (generation !== workspaceGenerationRef.current) return;
       setRepos((prev) => prev.map((r) => r.path === repoPath ? result : r));
+      if (result.status === 'error') await createAppNotification('repositories', 'Repository sync failed', `${result.name}: ${result.error || 'Sync failed.'}`, { view: 'list', repoPath }, requestedAt);
+      else await createAppNotification('repositories', 'Repository sync completed', `${result.name} synced successfully.`, { view: 'list', repoPath }, requestedAt);
       const now = new Date().toISOString();
       setLastSync(now);
       // Save cache
@@ -830,8 +891,9 @@ export function App() {
     } catch (err) {
       if (generation !== workspaceGenerationRef.current) return;
       setStatusMessage('Sync failed for ' + repoPath.split('/').pop());
+      await createAppNotification('repositories', 'Repository sync failed', `${repoPath.split(/[\\/]/).pop()}: ${err instanceof Error ? err.message : String(err)}`, { view: 'list', repoPath }, requestedAt);
     }
-  }, [cfg, repos, prs]);
+  }, [cfg, repos, prs, createAppNotification]);
 
   // ─── Sync Progress Listener ─────────────────────────────────────────────
 
@@ -872,6 +934,7 @@ export function App() {
 
   const fetchPRsForRepo = useCallback(async (repoPath: string, filterOverride?: 'open' | 'closed' | 'all') => {
     if (!cfg) return;
+    const requestedAt = new Date().toISOString();
     const generation = workspaceGenerationRef.current;
     const filter = filterOverride ?? prFilter;
     setPRLoading(true);
@@ -881,6 +944,7 @@ export function App() {
       if (!cfg.token || cfg.token.trim() === '') {
         setPRError('API token not configured. Press e to open settings and add your token.');
         setPRLoading(false);
+        await createAppNotification('prs', 'PR refresh failed', 'Add an API token in Settings before refreshing pull requests.', { view: 'prs' }, requestedAt);
         return;
       }
 
@@ -888,6 +952,7 @@ export function App() {
       if (!remoteInfo) {
         setPRError('Could not detect remote repository URL. Make sure the repo has a remote origin configured.');
         setPRLoading(false);
+        await createAppNotification('prs', 'PR refresh failed', `Could not detect the remote repository for ${repoPath.split(/[\\/]/).pop()}.`, { view: 'prs' }, requestedAt);
         return;
       }
       let provider = cfg.provider;
@@ -898,6 +963,7 @@ export function App() {
       if (!provider) {
         setPRError('Could not determine provider (github/gitlab/bitbucket). Set it in settings (press e).');
         setPRLoading(false);
+        await createAppNotification('prs', 'PR refresh failed', 'Could not determine the Git provider. Check Settings.', { view: 'prs' }, requestedAt);
         return;
       }
       const result = await window.api.fetchPRs(remoteInfo.owner, remoteInfo.repo, provider, cfg.token, undefined, filter, 1, PR_PAGE_SIZE);
@@ -919,9 +985,10 @@ export function App() {
       } else {
         setPRError(`${raw}`);
       }
+      await createAppNotification('prs', 'PR refresh failed', `${repoPath.split(/[\\/]/).pop()}: ${raw}`, { view: 'prs' }, requestedAt);
     }
     setPRLoading(false);
-  }, [cfg, prFilter]);
+  }, [cfg, prFilter, createAppNotification]);
 
   const fetchRepoPRInspector = useCallback(async (repoPath: string, filter: 'open' | 'closed' | 'all', page = 1) => {
     if (!cfg) return;
@@ -964,6 +1031,7 @@ export function App() {
   }, [cfg]);
 
   const fetchAllPRs = useCallback(async (filterOverride?: 'open' | 'closed' | 'all', reposOverride?: RepoState[]) => {
+    const requestedAt = new Date().toISOString();
     const generation = workspaceGenerationRef.current;
     const currentCfg = cfgRef.current;
     const currentRepos = reposOverride ?? reposRef.current;
@@ -983,13 +1051,13 @@ export function App() {
         // all provider calls at once.
         if (index > 0) await new Promise<void>((resolve) => setTimeout(resolve, Math.min(index * 100, 1500)));
         const remoteInfo = await window.api.getRemoteOwnerRepo(repo.path);
-        if (!remoteInfo) return;
+        if (!remoteInfo) throw new Error('Could not detect the remote repository URL.');
         let provider = currentCfg.provider;
         if (!provider) {
           const remoteUrl = await window.api.getRemoteUrl(repo.path);
           provider = await window.api.detectProvider(remoteUrl);
         }
-        if (!provider) return;
+        if (!provider) throw new Error('Could not determine the Git provider.');
         const result = await window.api.fetchPRs(remoteInfo.owner, remoteInfo.repo, provider, currentCfg.token, repo.name, filter, 1, PR_PAGE_SIZE);
         if (generation !== workspaceGenerationRef.current) return;
         setPRPagination((prev) => ({ ...prev, [repo.path]: { page: result.page, hasMore: result.hasMore } }));
@@ -1033,9 +1101,10 @@ export function App() {
     if (errors.length > 0 && loadedCount === 0) {
       setPRError(errors.length === 1 ? errors[0]! : `Failed for ${errors.length} repo(s). Check your token and network.`);
     }
+    if (errors.length > 0) await createAppNotification('prs', 'PR refresh failed', `${errors.length} ${errors.length === 1 ? 'repository' : 'repositories'} could not be refreshed.`, { view: 'prs' }, requestedAt);
     setPRLoading(false);
     setLastPRSync(new Date().toISOString());
-  }, [cfg, repos, prFilter]);
+  }, [cfg, repos, prFilter, createAppNotification]);
 
   const loadMorePRs = useCallback(async () => {
     const currentCfg = cfgRef.current;
@@ -1225,23 +1294,37 @@ export function App() {
   // ─── Kubernetes ─────────────────────────────────────────────────────────
 
   // Create a context tab (fetch its namespaces + deployments); activates it when asked.
-  const createKubeContextTab = useCallback(async (ctxName: string, activate: boolean) => {
+  const createKubeContextTab = useCallback(async (ctxName: string, activate: boolean, target?: { namespace: string; kind: KubeResourceKind; resourceName?: string }) => {
     const existing = kubeContextTabsRef.current.find((t) => t.id === ctxName);
     if (existing) {
       if (activate) setKubeActiveTab(ctxName);
+      if (target) {
+        setKubeContextTabs((prev) => prev.map((t) => t.id === ctxName ? { ...t, namespace: target.namespace, kind: target.kind, loading: true } : t));
+        try {
+          const resources = await window.api.k8sResources(ctxName, target.namespace, target.kind);
+          setKubeContextTabs((prev) => prev.map((t) => t.id === ctxName ? { ...t, resources, selected: Math.max(0, resources.items.findIndex((item) => item.name === target.resourceName)), loading: false } : t));
+        } catch (error) {
+          setKubeContextTabs((prev) => prev.map((t) => t.id === ctxName ? { ...t, loading: false, error: error instanceof Error ? error.message : String(error) } : t));
+        }
+      }
       return;
     }
     const ctxObj = kubeContextsRef.current.find((c) => c.name === ctxName);
-    const defaultNs = ctxObj?.namespace || 'default';
+    const defaultNs = target?.namespace || ctxObj?.namespace || 'default';
     const tab: KubeContextTab = {
-      id: ctxName, context: ctxName, namespace: defaultNs, namespaces: [],
-      kind: 'pods', resources: { kind: 'pods', columns: [], items: [] },
+      id: ctxName, context: ctxName, namespace: defaultNs, namespaces: target ? [defaultNs] : [],
+      kind: target?.kind ?? 'pods', resources: { kind: target?.kind ?? 'pods', columns: [], items: [] },
       podFilters: ['ReplicaSet'], podAgeFilter: 'all', watch: false, watchInterval: 2,
       selected: 0, selectionMode: false, selectedResourceKeys: [], loading: true, error: '',
     };
     setKubeContextTabs((prev) => [...prev, tab]);
     if (activate) setKubeActiveTab(ctxName);
     try {
+      if (target) {
+        const resources = await window.api.k8sResources(ctxName, defaultNs, target.kind);
+        setKubeContextTabs((prev) => prev.map((t) => t.id === ctxName ? { ...t, resources, selected: Math.max(0, resources.items.findIndex((item) => item.name === target.resourceName)) , loading: false } : t));
+        return;
+      }
       // Fetch namespaces and the default pod list in parallel.
       const [nsList, res] = await Promise.all([
         window.api.k8sNamespaces(ctxName).catch(() => []),
@@ -1252,6 +1335,57 @@ export function App() {
       setKubeContextTabs((prev) => prev.map((t) => t.id === ctxName ? { ...t, loading: false, error: err instanceof Error ? err.message : String(err) } : t));
     }
   }, []);
+
+  const openNotification = useCallback(async (notification: AppNotification) => {
+    const destination = notification.destination;
+    if (destination.view === 'list') {
+      if (destination.repoPath) {
+        const index = reposRef.current.findIndex((repo) => repo.path === destination.repoPath);
+        if (index >= 0) setSelectedRepo(index);
+      }
+      setView('list');
+      return;
+    }
+    if (destination.view === 'prs') {
+      setPRFilter('open');
+      setPrAllRepos(true);
+      setView('prs');
+      void fetchAllPRsRef.current('open');
+      return;
+    }
+    if (destination.view === 'mapping') {
+      setNotificationMappingTabId(destination.tabId ?? '');
+      setView('mapping');
+      return;
+    }
+    setView('k8s');
+    try {
+      const [contexts, settings] = await Promise.all([window.api.k8sContexts(), window.api.loadKubeContextSettings()]);
+      kubeContextsRef.current = contexts;
+      kubeContextSettingsRef.current = settings;
+      setKubeContexts(contexts);
+      setKubeContextSettings(settings);
+      if (settings[destination.context]?.enabled === false) {
+        showStatus(`Kubernetes context ${destination.context} is disabled in DeltaDot.`, true);
+        return;
+      }
+      await createKubeContextTab(destination.context, true, destination.resourceKind ? { namespace: destination.namespace || 'default', kind: destination.resourceKind, resourceName: destination.resourceName } : undefined);
+    } catch (error) {
+      showStatus(error instanceof Error ? error.message : String(error), true);
+    }
+  }, [createKubeContextTab, showStatus]);
+
+  const handleMappingReportResult = useCallback((success: boolean, tabId: string, tabName: string, requestedAt: string, error?: string) => {
+    void createAppNotification('mapping', success ? 'Mapping report generated' : 'Mapping report failed',
+      success ? `Report for ${tabName} is ready.` : `${tabName}: ${error || 'Report generation failed.'}`,
+      { view: 'mapping', tabId }, requestedAt);
+  }, [createAppNotification]);
+
+  const handleMappingDiffDetected = useCallback((tabId: string, tabName: string, mappingNames: string[], requestedAt: string) => {
+    void createAppNotification('mapping', 'Mapping sync detected changes',
+      `${mappingNames.length} mapping${mappingNames.length === 1 ? '' : 's'} changed in ${tabName}: ${mappingNames.join(', ')}.`,
+      { view: 'mapping', tabId }, requestedAt);
+  }, [createAppNotification]);
 
   // First entry: build the first context tab from the LAST selected context
   // (remembered across launches), falling back to the kubeconfig current context.
@@ -1286,11 +1420,12 @@ export function App() {
   }, [kubeContexts, kubeContextSettings]);
 
   const saveKubeContextSetting = useCallback(async (contextName: string, setting: KubeContextSettings[string]) => {
-    const next = { ...kubeContextSettings, [contextName]: { ...setting, enabled: setting.enabled !== false, displayName: setting.displayName?.trim() || undefined } };
-    setKubeContextSettings(next);
-    try { await window.api.saveKubeContextSettings(next); }
+    const normalized = { ...setting, enabled: setting.enabled !== false, displayName: setting.displayName?.trim() || undefined };
+    setKubeContextSettings((current) => ({ ...current, [contextName]: normalized }));
+    try { await window.api.saveKubeContextSettings(contextName, normalized); }
     catch (err) {
-      setKubeContextSettings(kubeContextSettings);
+      const persisted = await window.api.loadKubeContextSettings().catch(() => null);
+      if (persisted) setKubeContextSettings(persisted);
       throw err;
     }
     if (setting.enabled === false) {
@@ -1315,7 +1450,7 @@ export function App() {
     } else {
       setKubeError('');
     }
-  }, [kubeContextSettings]);
+  }, []);
 
   // Open (or activate) a context in its own tab; remember it as the last selected context.
   const openKubeContextTab = useCallback(async (ctxName: string) => {
@@ -1610,8 +1745,8 @@ export function App() {
         await window.api.k8sRestartDeployment(action.context, action.namespace, action.name);
         showStatus(`Restart requested for ${action.name}`);
       } else {
-        const count = await window.api.k8sRestartAllDeployments(action.context, action.namespace);
-        showStatus(`Restart requested for ${count} deployment${count === 1 ? '' : 's'}`);
+        const result = await window.api.k8sRestartAllDeployments(action.context, action.namespace);
+        showStatus(`Restart requested for ${result.count}; ${result.failures.length} failed`, result.failures.length > 0);
       }
       refreshKubeTabRef.current(action.tabId);
     } catch (err) {
@@ -2321,6 +2456,9 @@ export function App() {
       }
 
       switch (view) {
+        case 'notifications':
+          if (e.key === 'Escape' || e.key === 'b') { e.preventDefault(); setView(notificationReturnViewRef.current); }
+          break;
         case 'config':
           if (e.key === 'Escape' || e.key === 'b') {
             e.preventDefault();
@@ -2992,8 +3130,15 @@ export function App() {
             activeWorkspaceId={activeWorkspaceId}
             onEditWorkspace={setEditWorkspace}
             onDeleteWorkspace={handleDeleteWorkspace}
+            notificationPreferences={notificationPreferences}
+            onNotificationPreferencesChange={saveNotificationPreferences}
           />
         );
+      case 'notifications':
+        return <NotificationsView notifications={notifications} unreadCount={unreadNotificationCount}
+          onBack={() => setView(notificationReturnViewRef.current)}
+          onMarkAllRead={() => { void markAllNotificationsRead(); }}
+          onOpen={(notification) => { void markNotificationRead(notification.id); void openNotification(notification); }} />;
       case 'list':
         return (
           <>
@@ -3391,13 +3536,15 @@ export function App() {
             mappingTabs={cfg.deploymentMappingTabs ?? []}
             legacyMappings={cfg.deploymentMappings ?? []}
             preferredContext={cfg.mappingContext}
-            preferredTabId={cfg.activeDeploymentMappingTab}
+            preferredTabId={notificationMappingTabId || cfg.activeDeploymentMappingTab}
             preferredDisplay={cfg.deploymentMappingView ?? 'all'}
             editing={mappingEditing}
             syncing={isSyncing}
             onEdit={() => setMappingEditing(true)}
             onCancel={() => setMappingEditing(false)}
             onOpenPR={openDashboardPRDetail}
+            onMappingReportResult={handleMappingReportResult}
+            onMappingDiffDetected={handleMappingDiffDetected}
             onDisplayChange={(deploymentMappingView) => {
               const nextCfg = { ...cfg, deploymentMappingView };
               setCfg(nextCfg);
@@ -3421,6 +3568,8 @@ export function App() {
             }}
           />
         );
+      case 'infrastructure':
+        return <InfrastructureSimulator key={activeWorkspaceId ?? workspacePath} workspaceId={activeWorkspaceId ?? workspacePath} />;
       case 'k8s':
         return (
           <K8sView
@@ -3520,6 +3669,12 @@ export function App() {
             onOpenConfig={() => setView('config')}
             theme={cfg.theme}
             onToggleTheme={toggleTheme}
+            notifications={notifications}
+            unreadNotificationCount={unreadNotificationCount}
+            onMarkNotificationRead={(id) => { void markNotificationRead(id); }}
+            onMarkAllNotificationsRead={() => { void markAllNotificationsRead(); }}
+            onOpenNotification={(notification) => { void openNotification(notification); }}
+            onSeeAllNotifications={() => { if (view !== 'notifications') notificationReturnViewRef.current = view; setView('notifications'); }}
           />
 
             <div className="main-content">
@@ -3624,6 +3779,8 @@ export function App() {
           activeWorkspaceId={activeWorkspaceId}
           onEditWorkspace={setEditWorkspace}
           onDeleteWorkspace={handleDeleteWorkspace}
+          notificationPreferences={notificationPreferences}
+          onNotificationPreferencesChange={saveNotificationPreferences}
         />
       )}
 

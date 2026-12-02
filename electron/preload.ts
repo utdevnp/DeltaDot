@@ -1,20 +1,44 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import { homedir } from 'os';
-import type { AppConfig, RepoState, RepoGitInfo, DeploymentTagComparison, CacheFile, Provider, CommitDetail, PRDetail, PRPage, JiraIssue, Workspace, KubeContext, KubeContextSettings, KubeDeploymentSummary, KubeDeploymentDetail, KubeResourceKind, KubeResourceList, LocalChangesSnapshot, ForceFetchPreflight, ForceFetchProgress } from '../core/types.js';
+import type { AppConfig, AppNotification, RepoState, RepoGitInfo, DeploymentTagComparison, CacheFile, Provider, CommitDetail, PRDetail, PRPage, JiraIssue, Workspace, KubeContext, KubeContextSettings, KubeDeploymentSummary, KubeDeploymentDetail, KubeResourceKind, KubeResourceList, LocalChangesSnapshot, ForceFetchPreflight, ForceFetchProgress, InfraProfile, InfraScopeMap, InfraSimulationRun, InfraSimulatorSettings, InfraTokenProfile, InfraScenario, NotificationPreferences } from '../core/types.js';
+
 
 export interface DeltaDotAPI {
   homeDir: string;
-  getAppInfo: () => Promise<{ version: string; name: string }>;
+  getAppInfo: () => Promise<{ version: string; name: string; databasePath: string }>;
   initialize: (args: Partial<AppConfig>) => Promise<AppConfig>;
   findRepos: (workspace: string) => Promise<string[]>;
   loadCache: (workspace: string, base?: string, release?: string) => Promise<CacheFile | null>;
   saveCache: (cache: CacheFile) => Promise<void>;
   loadCurrentMappingReport: (workspaceId: string) => Promise<unknown | null>;
   saveCurrentMappingReport: (workspaceId: string, report: unknown | null) => Promise<void>;
+  infraListProfiles: (workspaceId: string) => Promise<InfraProfile[]>;
+  infraSaveProfile: (profile: InfraProfile) => Promise<void>;
+  infraDeleteProfile: (workspaceId: string, profileId: string) => Promise<void>;
+  infraListScopeMaps: (workspaceId: string) => Promise<InfraScopeMap[]>;
+  infraSaveScopeMap: (scopeMap: InfraScopeMap) => Promise<void>;
+  infraImportScopeMapFile: () => Promise<{ name: string; sourceRef: string; entries: InfraScopeMap['entries'] } | null>;
+  infraImportScopeMapUrl: (url: string) => Promise<{ name: string; sourceRef: string; entries: InfraScopeMap['entries'] }>;
+  infraListTokenProfiles: (workspaceId: string, profileId?: string) => Promise<InfraTokenProfile[]>;
+  infraSaveTokenProfile: (token: InfraTokenProfile) => Promise<void>;
+  infraDeleteTokenProfile: (workspaceId: string, tokenId: string) => Promise<void>;
+  infraListScenarios: (workspaceId: string) => Promise<InfraScenario[]>;
+  infraSaveScenario: (scenario: InfraScenario) => Promise<void>;
+  infraSaveRun: (run: InfraSimulationRun) => Promise<void>;
+  infraListRuns: (workspaceId: string, limit?: number) => Promise<InfraSimulationRun[]>;
+  infraLoadSettings: (workspaceId: string) => Promise<InfraSimulatorSettings>;
+  infraSaveSettings: (workspaceId: string, settings: InfraSimulatorSettings) => Promise<void>;
   loadMappingColumnPrefs: (legacy?: Record<string, string[]>) => Promise<Record<string, string[]>>;
   saveMappingColumnPrefs: (preferences: Record<string, string[]>) => Promise<void>;
   loadConfig: () => Promise<Partial<AppConfig>>;
   saveConfig: (cfg: AppConfig) => Promise<void>;
+  loadNotificationPreferences: () => Promise<NotificationPreferences>;
+  saveNotificationPreferences: (preferences: NotificationPreferences) => Promise<void>;
+  listNotifications: () => Promise<AppNotification[]>;
+  createNotification: (notification: AppNotification) => Promise<AppNotification[]>;
+  markNotificationRead: (id: string) => Promise<AppNotification[]>;
+  markAllNotificationsRead: () => Promise<AppNotification[]>;
+  onNotificationDataChanged: (callback: () => void) => () => void;
   getConfig: () => Promise<AppConfig | null>;
   syncOneRepo: (repoPath: string, base: string, release: string, fetchMode?: 'all' | 'origin') => Promise<RepoState>;
   syncAllRepos: (repoPaths: string[], base: string, release: string) => Promise<RepoState[]>;
@@ -64,7 +88,7 @@ export interface DeltaDotAPI {
   saveWorkspaces: (wsList: Workspace[]) => Promise<void>;
   k8sContexts: () => Promise<KubeContext[]>;
   loadKubeContextSettings: () => Promise<KubeContextSettings>;
-  saveKubeContextSettings: (settings: KubeContextSettings) => Promise<void>;
+  saveKubeContextSettings: (contextName: string, setting: KubeContextSettings[string]) => Promise<void>;
   k8sNamespaces: (contextName: string) => Promise<string[]>;
   k8sDeployments: (contextName: string, namespace: string) => Promise<KubeDeploymentSummary[]>;
   k8sDeploymentDetail: (contextName: string, namespace: string, name: string) => Promise<KubeDeploymentDetail>;
@@ -75,8 +99,8 @@ export interface DeltaDotAPI {
   onK8sPodLogChunk: (callback: (streamId: string, chunk: string) => void) => () => void;
   onK8sPodLogStreamStatus: (callback: (streamId: string, status: 'end' | 'error', message?: string) => void) => () => void;
   saveK8sLogs: (filename: string, content: string) => Promise<string | null>;
-  k8sRestartDeployment: (contextName: string, namespace: string, name: string) => Promise<void>;
-  k8sRestartAllDeployments: (contextName: string, namespace: string) => Promise<number>;
+  k8sRestartDeployment: (contextName: string, namespace: string, name: string) => Promise<{ baselineUpdatedAt: string; restartedAt: string }>;
+  k8sRestartAllDeployments: (contextName: string, namespace: string) => Promise<{ count: number; targets: Array<{ namespace: string; name: string; baselineUpdatedAt: string }>; failures: Array<{ namespace: string; name: string; error: string }> }>;
   k8sDeleteJob: (contextName: string, namespace: string, name: string) => Promise<void>;
   k8sDeleteResource: (contextName: string, namespace: string, kind: KubeResourceKind, name: string) => Promise<void>;
   k8sDescribeResource: (contextName: string, namespace: string, kind: KubeResourceKind, name: string) => Promise<string>;
@@ -94,10 +118,37 @@ const api: DeltaDotAPI = {
   saveCache: (cache) => ipcRenderer.invoke('save-cache', cache),
   loadCurrentMappingReport: (workspaceId) => ipcRenderer.invoke('load-current-mapping-report', workspaceId),
   saveCurrentMappingReport: (workspaceId, report) => ipcRenderer.invoke('save-current-mapping-report', workspaceId, report),
+  infraListProfiles: (workspaceId) => ipcRenderer.invoke('infra-list-profiles', workspaceId),
+  infraSaveProfile: (profile) => ipcRenderer.invoke('infra-save-profile', profile),
+  infraDeleteProfile: (workspaceId, profileId) => ipcRenderer.invoke('infra-delete-profile', workspaceId, profileId),
+  infraListScopeMaps: (workspaceId) => ipcRenderer.invoke('infra-list-scope-maps', workspaceId),
+  infraSaveScopeMap: (scopeMap) => ipcRenderer.invoke('infra-save-scope-map', scopeMap),
+  infraImportScopeMapFile: () => ipcRenderer.invoke('infra-import-scope-map-file'),
+  infraImportScopeMapUrl: (url) => ipcRenderer.invoke('infra-import-scope-map-url', url),
+  infraListTokenProfiles: (workspaceId, profileId) => ipcRenderer.invoke('infra-list-token-profiles', workspaceId, profileId),
+  infraSaveTokenProfile: (token) => ipcRenderer.invoke('infra-save-token-profile', token),
+  infraDeleteTokenProfile: (workspaceId, tokenId) => ipcRenderer.invoke('infra-delete-token-profile', workspaceId, tokenId),
+  infraListScenarios: (workspaceId) => ipcRenderer.invoke('infra-list-scenarios', workspaceId),
+  infraSaveScenario: (scenario) => ipcRenderer.invoke('infra-save-scenario', scenario),
+  infraSaveRun: (run) => ipcRenderer.invoke('infra-save-run', run),
+  infraListRuns: (workspaceId, limit) => ipcRenderer.invoke('infra-list-runs', workspaceId, limit),
+  infraLoadSettings: (workspaceId) => ipcRenderer.invoke('infra-load-settings', workspaceId),
+  infraSaveSettings: (workspaceId, settings) => ipcRenderer.invoke('infra-save-settings', workspaceId, settings),
   loadMappingColumnPrefs: (legacy) => ipcRenderer.invoke('load-mapping-column-prefs', legacy),
   saveMappingColumnPrefs: (preferences) => ipcRenderer.invoke('save-mapping-column-prefs', preferences),
   loadConfig: () => ipcRenderer.invoke('load-config'),
   saveConfig: (cfg) => ipcRenderer.invoke('save-config', cfg),
+  loadNotificationPreferences: () => ipcRenderer.invoke('load-notification-preferences'),
+  saveNotificationPreferences: (preferences) => ipcRenderer.invoke('save-notification-preferences', preferences),
+  listNotifications: () => ipcRenderer.invoke('list-notifications'),
+  createNotification: (notification) => ipcRenderer.invoke('create-notification', notification),
+  markNotificationRead: (id) => ipcRenderer.invoke('mark-notification-read', id),
+  markAllNotificationsRead: () => ipcRenderer.invoke('mark-all-notifications-read'),
+  onNotificationDataChanged: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on('notification-data-changed', listener);
+    return () => { ipcRenderer.removeListener('notification-data-changed', listener); };
+  },
   getConfig: () => ipcRenderer.invoke('get-config'),
   syncOneRepo: (repoPath, base, release, fetchMode) => ipcRenderer.invoke('sync-one-repo', repoPath, base, release, fetchMode),
   syncAllRepos: (repoPaths, base, release) => ipcRenderer.invoke('sync-all-repos', repoPaths, base, release),
@@ -169,7 +220,7 @@ const api: DeltaDotAPI = {
   saveWorkspaces: (wsList) => ipcRenderer.invoke('save-workspaces', wsList),
   k8sContexts: () => ipcRenderer.invoke('k8s-contexts'),
   loadKubeContextSettings: () => ipcRenderer.invoke('k8s-context-settings'),
-  saveKubeContextSettings: (settings) => ipcRenderer.invoke('save-k8s-context-settings', settings),
+  saveKubeContextSettings: (contextName, setting) => ipcRenderer.invoke('save-k8s-context-settings', contextName, setting),
   k8sNamespaces: (contextName) => ipcRenderer.invoke('k8s-namespaces', contextName),
   k8sDeployments: (contextName, namespace) => ipcRenderer.invoke('k8s-deployments', contextName, namespace),
   k8sDeploymentDetail: (contextName, namespace, name) => ipcRenderer.invoke('k8s-deployment-detail', contextName, namespace, name),

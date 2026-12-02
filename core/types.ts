@@ -1,11 +1,272 @@
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export type RepoStatus = 'loading' | 'stale' | 'syncing' | 'synced' | 'behind' | 'error';
-export type View = 'home' | 'list' | 'commits' | 'detail' | 'config' | 'prs' | 'prdetail' | 'review' | 'k8s' | 'mapping';
+export type View = 'home' | 'list' | 'commits' | 'detail' | 'config' | 'prs' | 'prdetail' | 'review' | 'k8s' | 'mapping' | 'notifications' | 'infrastructure';
 export type InputMode = 'none' | 'search' | 'command';
 export type Provider = 'github' | 'gitlab' | 'bitbucket';
 export type TaskProvider = 'none' | 'jira' | 'clickup' | 'github';
 export type ThemeMode = 'dark' | 'light' | 'system';
+
+export type InfraNodeKind = 'client' | 'network' | 'nat' | 'firewall' | 'gateway' | 'middleware' | 'api' | 'database' | 'external';
+export type InfraNodeStatus = 'active' | 'paused' | 'down';
+export type InfraNodeDisplayMode = 'details' | 'name' | 'icon';
+export type InfraCompareMode = 'old-flow-new-config' | 'new-flow-old-config';
+export type InfraTokenKind = 'jwt' | 'api-key' | 'opaque-bearer';
+export type InfraScopeMapSource = 'file' | 'url' | 'manual';
+export type InfraConditionField = 'tokenType' | 'scope' | 'claim' | 'method' | 'path' | 'protocol' | 'port' | 'query' | 'pathParam' | 'userParam' | 'source' | 'destination';
+export type InfraConditionOperator = 'equals' | 'contains' | 'startsWith' | 'exists';
+
+export interface InfraCondition {
+  id: string;
+  field: InfraConditionField;
+  operator: InfraConditionOperator;
+  value: string;
+}
+
+export interface InfraEndpointPolicy {
+  method: string;
+  path: string;
+  requiredScopes?: string[];
+  conditions?: InfraCondition[];
+}
+
+export interface InfraFirewallRule {
+  action: 'allow' | 'deny';
+  conditions: InfraCondition[];
+}
+
+export interface InfraNodePolicy {
+  conditions?: InfraCondition[];
+  address?: string;
+  cidr?: string;
+  exposure?: 'public' | 'private' | 'restricted';
+  allowedSourceCidrs?: string[];
+  engine?: string;
+  endpoints?: InfraEndpointPolicy[];
+  routes?: InfraEndpointPolicy[];
+  requiredScopes?: string[];
+  middlewareType?: 'jwt' | 'scope' | 'jwt-scope' | 'none';
+  defaultAction?: 'allow' | 'deny';
+  rules?: InfraFirewallRule[];
+  sourceTranslation?: string;
+  destinationTranslation?: string;
+  protocol?: string;
+  port?: number;
+  allowedProtocols?: string[];
+  ports?: number[];
+  operations?: string[];
+  [key: string]: unknown;
+}
+
+export interface InfraNode {
+  id: string;
+  kind: InfraNodeKind;
+  name: string;
+  status: InfraNodeStatus;
+  position: { x: number; y: number };
+  size?: { width: number; height: number };
+  config: InfraNodePolicy;
+}
+
+export type InfraEdgeStyle = 'default' | 'straight' | 'step' | 'smoothstep';
+
+export interface InfraEdge {
+  id: string;
+  source: string;
+  target: string;
+  sourceHandle?: string;
+  targetHandle?: string;
+  type?: InfraEdgeStyle;
+  label?: string;
+  conditions?: InfraCondition[];
+}
+
+export interface InfraGraph {
+  nodes: InfraNode[];
+  edges: InfraEdge[];
+}
+
+export interface InfraScopeEntry {
+  method: string;
+  path: string;
+  requiredScopes: string[];
+}
+
+export interface InfraScopeMap {
+  id: string;
+  workspaceId: string;
+  name: string;
+  sourceType: InfraScopeMapSource;
+  sourceRef?: string;
+  entries: InfraScopeEntry[];
+  createdAt: string;
+}
+
+export interface InfraTokenProfile {
+  id: string;
+  workspaceId: string;
+  profileId: string;
+  name: string;
+  type: InfraTokenKind;
+  scopes: string[];
+  claims: Record<string, unknown>;
+  enabled: boolean;
+  signatureValid: boolean;
+  expiresAt?: string;
+}
+
+export interface InfraProfile {
+  id: string;
+  workspaceId: string;
+  name: string;
+  releaseLabel: string;
+  parentProfileId?: string;
+  compareProfileId?: string;
+  scopeMapId?: string;
+  graph: InfraGraph;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InfraScenario {
+  id: string;
+  workspaceId: string;
+  name: string;
+  method: string;
+  path: string;
+  protocol: string;
+  port?: number;
+  source?: string;
+  destination?: string;
+  headers?: Record<string, string>;
+  queryParams: Record<string, string>;
+  pathParams: Record<string, string>;
+  userParams: Record<string, string>;
+  body?: string;
+  tokenProfileId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type InfraTraceStatus = 'passed' | 'blocked' | 'unreached';
+export interface InfraRequestSnapshot {
+  method: string;
+  path: string;
+  protocol: string;
+  port?: number;
+  source?: string;
+  destination?: string;
+  url?: string;
+  headers?: Record<string, string>;
+  queryParams?: Record<string, string>;
+  pathParams?: Record<string, string>;
+  userParams?: Record<string, string>;
+  body?: string;
+}
+export interface InfraTraceRequest extends Omit<InfraRequestSnapshot, 'body'> {}
+export interface InfraTraceEntry {
+  nodeId: string;
+  nodeName: string;
+  nodeKind: InfraNodeKind;
+  status: InfraTraceStatus;
+  detail: string;
+  elapsedMs: number;
+  request?: InfraTraceRequest;
+  forwardedRequest?: InfraTraceRequest;
+  requirements?: string[];
+  requestUrl?: string;
+}
+
+export interface InfraSimulationResponse {
+  statusCode: number;
+  statusText: string;
+  headers: Record<string, string>;
+  body: string;
+  originNodeId?: string;
+  originNodeName: string;
+}
+
+export interface InfraLifecycleEvent {
+  phase: 'request' | 'response';
+  nodeId?: string;
+  nodeName: string;
+  detail: string;
+  url?: string;
+  statusCode?: number;
+  headers?: Record<string, string>;
+}
+
+export interface InfraSimulationResult {
+  outcome: 'allowed' | 'denied' | 'unrouted';
+  statusCode: number;
+  message: string;
+  trace: InfraTraceEntry[];
+  reachedNodeIds: string[];
+  missingScopes: string[];
+  request?: InfraRequestSnapshot;
+  response?: InfraSimulationResponse;
+  lifecycle?: InfraLifecycleEvent[];
+}
+
+export interface InfraSimulationRun {
+  id: string;
+  workspaceId: string;
+  profileId: string;
+  compareProfileId?: string;
+  mode?: InfraCompareMode;
+  scenarioId: string;
+  result: InfraSimulationResult;
+  createdAt: string;
+}
+
+export interface InfraSimulatorSettings {
+  selectedProfileId?: string;
+  compareProfileId?: string;
+  compareMode: InfraCompareMode;
+  displayMode: InfraNodeDisplayMode;
+  toolboxCollapsed?: boolean;
+  inspectorCollapsed?: boolean;
+  toolboxWidth?: number;
+  inspectorWidth?: number;
+}
+
+export type NotificationCategory = 'repositories' | 'prs' | 'kubernetes' | 'mapping';
+export type NotificationDestination =
+  | { view: 'list'; repoPath?: string }
+  | { view: 'prs' }
+  | { view: 'k8s'; context: string; namespace?: string; resourceName?: string; resourceKind?: KubeResourceKind }
+  | { view: 'mapping'; tabId?: string };
+
+export interface AppNotification {
+  id: string;
+  category: NotificationCategory;
+  title: string;
+  message: string;
+  createdAt: string;
+  requestedAt?: string;
+  readAt: string | null;
+  destination: NotificationDestination;
+}
+
+export interface NotificationPreferences {
+  categories: Record<NotificationCategory, boolean>;
+  kubeContexts: string[];
+}
+
+export type NotificationOperationStatus = 'pending' | 'completed' | 'failed';
+export interface NotificationOperation {
+  id: string;
+  category: NotificationCategory;
+  kind: 'kube-restart' | 'kube-delete';
+  status: NotificationOperationStatus;
+  context: string;
+  namespace: string;
+  resourceKind: string;
+  resourceName: string;
+  baselineUpdatedAt?: string;
+  createdAt: string;
+  error?: string;
+}
 
 export interface Workspace {
   id: string;

@@ -17,9 +17,26 @@ test('creates versioned schema and round-trips settings, caches, mappings, and c
   const root = makeRoot();
   const store = new DeltaDotDatabase(join(root, 'deltadot.sqlite'), join(root, 'legacy'));
   try {
+    assert.equal(store.databasePath, join(root, 'deltadot.sqlite'));
     const tableCount = store.db.prepare("SELECT count(*) AS count FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get().count;
-    assert.equal(tableCount, 13);
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 2);
+    assert.equal(tableCount, 21);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 5);
+    assert.deepEqual(store.loadNotificationPreferences(), { categories: { repositories: true, prs: true, kubernetes: true, mapping: true }, kubeContexts: [] });
+    const notificationPreferences = { categories: { repositories: true, prs: false, kubernetes: true, mapping: true }, kubeContexts: ['dev'] };
+    store.saveNotificationPreferences(notificationPreferences);
+    assert.deepEqual(store.loadNotificationPreferences(), notificationPreferences);
+    const notification = { id: 'notification-1', category: 'kubernetes', title: 'Deployment restarted', message: 'api is ready', createdAt: '2026-11-12T00:00:00.000Z', readAt: null, destination: { view: 'k8s', context: 'dev', namespace: 'default', resourceName: 'api', resourceKind: 'deployments' } };
+    store.addNotification(notification, 'operation-1');
+    assert.deepEqual(store.listNotifications(), [notification]);
+    store.markNotificationRead(notification.id, '2026-11-12T00:01:00.000Z');
+    assert.equal(store.listNotifications()[0].readAt, '2026-11-12T00:01:00.000Z');
+    store.markAllNotificationsRead('2026-11-12T00:02:00.000Z');
+    const operation = { id: 'operation-1', category: 'kubernetes', kind: 'kube-restart', status: 'pending', context: 'dev', namespace: 'default', resourceKind: 'deployments', resourceName: 'api', baselineUpdatedAt: '', createdAt: '2026-11-12T00:00:00.000Z' };
+    store.addNotificationOperation(operation);
+    assert.deepEqual(store.listPendingNotificationOperations(), [operation]);
+    assert.equal(store.listNotifications()[0].requestedAt, operation.createdAt);
+    store.updateNotificationOperation(operation.id, 'completed');
+    assert.deepEqual(store.listPendingNotificationOperations(), []);
 
     const workspace = {
       id: 'ws-1', name: 'Workspace', path: join(root, 'project'), color: 'blue', config: {
@@ -106,10 +123,19 @@ test('restores the saved current report after reopening the database', () => {
   let store = new DeltaDotDatabase(dbPath, join(root, 'legacy'));
   const report = { tabId: 'tab-1', title: 'Current report', rows: [{ mapping: { id: 'mapping-1' }, prs: [] }] };
   store.saveCurrentReport('workspace-1', report);
+  const preferences = { categories: { repositories: false, prs: true, kubernetes: true, mapping: true }, kubeContexts: ['dev'] };
+  store.saveNotificationPreferences(preferences);
+  const notification = { id: 'persisted-notification', category: 'repositories', title: 'Sync complete', message: 'api synced', requestedAt: '2026-11-11T23:58:00.000Z', createdAt: '2026-11-12T00:00:00.000Z', readAt: null, destination: { view: 'list', repoPath: '/repo' } };
+  store.addNotification(notification);
+  const operation = { id: 'persisted-operation', category: 'kubernetes', kind: 'kube-delete', status: 'pending', context: 'dev', namespace: 'default', resourceKind: 'pods', resourceName: 'api-1', createdAt: '2026-11-12T00:00:00.000Z' };
+  store.addNotificationOperation(operation);
   store.close();
   store = new DeltaDotDatabase(dbPath, join(root, 'legacy'));
   try {
     assert.deepEqual(store.loadCurrentReport('workspace-1'), report);
+    assert.deepEqual(store.loadNotificationPreferences(), preferences);
+    assert.deepEqual(store.listNotifications(), [notification]);
+    assert.deepEqual(store.listPendingNotificationOperations(), [operation]);
   } finally {
     store.close();
     rmSync(root, { recursive: true, force: true });
@@ -129,7 +155,7 @@ test('upgrades schema v1 and preserves duplicate PR rows', () => {
 
   const store = new DeltaDotDatabase(dbPath, join(root, 'legacy'));
   try {
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 2);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 5);
     const pr = { number: 42, repoName: 'api', title: 'Same PR', author: '', state: 'open', sourceBranch: '', targetBranch: '', createdAt: '', url: '', approved: false };
     store.saveCache({ workspace: '/workspace', base: 'main', release: 'R1', lastFullSync: '', repos: [], prs: [pr, pr] });
     assert.deepEqual(store.loadCache('/workspace').prs, [pr, pr]);
@@ -137,6 +163,25 @@ test('upgrades schema v1 and preserves duplicate PR rows', () => {
     store.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('upgrades notification history from v3 and recovers linked operation start time', () => {
+  const root = makeRoot();
+  const dbPath = join(root, 'deltadot.sqlite');
+  const oldDb = new DatabaseSync(dbPath);
+  oldDb.exec(`
+    CREATE TABLE notifications (id TEXT PRIMARY KEY, category TEXT NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL, read_at TEXT, destination_json TEXT NOT NULL, operation_id TEXT);
+    CREATE TABLE notification_operations (id TEXT PRIMARY KEY, category TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, context TEXT NOT NULL, namespace TEXT NOT NULL, resource_kind TEXT NOT NULL, resource_name TEXT NOT NULL, baseline_updated_at TEXT, created_at TEXT NOT NULL, error TEXT);
+    INSERT INTO notification_operations VALUES ('op', 'kubernetes', 'kube-delete', 'completed', 'dev', 'default', 'pods', 'api', NULL, '2026-11-12T00:00:00.000Z', NULL);
+    INSERT INTO notifications VALUES ('n', 'kubernetes', 'Pod deleted', 'api deleted', '2026-11-12T00:02:00.000Z', NULL, '{"view":"k8s","context":"dev"}', 'op');
+    PRAGMA user_version=3;
+  `);
+  oldDb.close();
+  const store = new DeltaDotDatabase(dbPath, join(root, 'legacy'));
+  try {
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 5);
+    assert.equal(store.listNotifications()[0].requestedAt, '2026-11-12T00:00:00.000Z');
+  } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
 test('retains malformed sources and retries without overwriting newer database values', () => {

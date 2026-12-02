@@ -8,6 +8,8 @@ interface BottomBarProps {
 
 const KEYBINDINGS: Record<View, { key: string; desc: string }[]> = {
   home: [],
+  notifications: [{ key: 'b / Esc', desc: 'back' }],
+  infrastructure: [],
   list: [
     { key: '↑↓ j/k', desc: 'navigate' },
     { key: '↵ / c', desc: 'commits' },

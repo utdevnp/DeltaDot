@@ -2,6 +2,8 @@ import React, { useEffect, useState } from 'react';
 import { SPINNER } from '../../core/utils.js';
 import { timeAgo } from '../../core/utils.js';
 import type { ThemeMode, Workspace, BranchPair } from '../../core/types.js';
+import type { AppNotification } from '../../core/types.js';
+import { NotificationCenter } from './NotificationCenter';
 
 interface TopBarProps {
   workspacePath: string;
@@ -23,6 +25,12 @@ interface TopBarProps {
   onSyncAll: () => void;
   theme: ThemeMode;
   onToggleTheme: () => void;
+  notifications: AppNotification[];
+  unreadNotificationCount: number;
+  onMarkNotificationRead: (id: string) => void;
+  onMarkAllNotificationsRead: () => void;
+  onOpenNotification: (notification: AppNotification) => void;
+  onSeeAllNotifications: () => void;
 }
 
 function folderName(p: string): string {
@@ -30,7 +38,7 @@ function folderName(p: string): string {
   return normalized.split(/[\\/]/).pop() || normalized;
 }
 
-export function TopBar({ workspacePath, branchPairs, activeBranchPairId, onSwitchBranchPair, repoCount, isSyncing, syncProgress, lastSync, onEditWorkspace, onOpenConfig, workspaces, activeWorkspaceId, onSwitchWorkspace, onAddWorkspace, onSyncAll, theme, onToggleTheme }: TopBarProps) {
+export function TopBar({ workspacePath, branchPairs, activeBranchPairId, onSwitchBranchPair, repoCount, isSyncing, syncProgress, lastSync, onEditWorkspace, onOpenConfig, workspaces, activeWorkspaceId, onSwitchWorkspace, onAddWorkspace, onSyncAll, theme, onToggleTheme, notifications, unreadNotificationCount, onMarkNotificationRead, onMarkAllNotificationsRead, onOpenNotification, onSeeAllNotifications }: TopBarProps) {
   const [aboutOpen, setAboutOpen] = useState(false);
   const [appInfo, setAppInfo] = useState<{ version: string; name: string } | null>(null);
   const activeWorkspace = workspaces.find((workspace) => workspace.id === activeWorkspaceId);
@@ -138,6 +146,7 @@ export function TopBar({ workspacePath, branchPairs, activeBranchPairId, onSwitc
             </svg>
           )}
         </span>
+        <NotificationCenter notifications={notifications} unreadCount={unreadNotificationCount} onMarkRead={onMarkNotificationRead} onMarkAllRead={onMarkAllNotificationsRead} onOpen={onOpenNotification} onSeeAll={onSeeAllNotifications} />
         <button
           type="button"
           onClick={onOpenConfig}
@@ -189,6 +198,7 @@ export function TopBar({ workspacePath, branchPairs, activeBranchPairId, onSwitc
         </button>
       </div>
       <div className="dashboard-topbar-actions">
+        <NotificationCenter notifications={notifications} unreadCount={unreadNotificationCount} onMarkRead={onMarkNotificationRead} onMarkAllRead={onMarkAllNotificationsRead} onOpen={onOpenNotification} onSeeAll={onSeeAllNotifications} />
         <button type="button" className="btn btn-outline btn-sm dashboard-topbar-settings" onClick={onOpenConfig} aria-label="Open settings" title="Settings">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .3 1.8l.1.1-2.8 2.8-.1-.1a1.65 1.65 0 0 0-1.8-.3 1.65 1.65 0 0 0-1 1.5v.2h-4v-.2a1.65 1.65 0 0 0-1-1.5 1.65 1.65 0 0 0-1.8.3l-.1.1-2.8-2.8.1-.1A1.65 1.65 0 0 0 4.7 15a1.65 1.65 0 0 0-1.5-1H3v-4h.2a1.65 1.65 0 0 0 1.5-1 1.65 1.65 0 0 0-.3-1.8l-.1-.1 2.8-2.8.1.1a1.65 1.65 0 0 0 1.8.3 1.65 1.65 0 0 0 1-1.5V2h4v.2a1.65 1.65 0 0 0 1 1.5 1.65 1.65 0 0 0 1.8-.3l.1-.1 2.8 2.8-.1.1a1.65 1.65 0 0 0-.3 1.8 1.65 1.65 0 0 0 1.5 1h.2v4h-.2a1.65 1.65 0 0 0-1.5 1Z"/></svg>
           Settings
