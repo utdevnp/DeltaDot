@@ -37,7 +37,16 @@ I built DeltaDot to bring repository and pull request status together with relea
 - **Multiple workspaces and branch pairs** — Keep workspace settings separate and cycle through saved branch comparisons.
 - **Local persistence and themes** — Save workspace data locally and choose dark, light, or system appearance.
 
-## Requirements
+## Tech stack
+
+- **Desktop:** Electron
+- **UI:** React 19, TypeScript, Vite 8
+- **Storage:** SQLite through Node.js `node:sqlite`
+- **Kubernetes:** `@kubernetes/client-node`
+- **Infrastructure canvas:** React Flow (`@xyflow/react`)
+- **Styling:** CSS variables, Tailwind CSS 4, and daisyUI 5
+
+## Prerequisites
 
 - macOS to run the packaged application.
 - Node.js, npm, and Git to run or build DeltaDot from source.
@@ -67,15 +76,6 @@ npm run package
 ```
 
 The package is written to `release/`. See [macOS packaging](#macos-packaging) for signing and permission notes.
-
-## Tech stack
-
-- **Desktop:** Electron
-- **UI:** React 19, TypeScript, Vite 8
-- **Storage:** SQLite through Node.js `node:sqlite`
-- **Kubernetes:** `@kubernetes/client-node`
-- **Infrastructure canvas:** React Flow (`@xyflow/react`)
-- **Styling:** CSS variables, Tailwind CSS 4, and daisyUI 5
 
 ## Data and connections
 
