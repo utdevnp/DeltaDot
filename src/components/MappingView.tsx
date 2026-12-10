@@ -124,12 +124,13 @@ interface Props {
   legacyMappings: DeploymentMapping[];
   preferredContext?: string;
   preferredTabId?: string;
+  preferredView?: 'mapping' | 'report';
   preferredDisplay: 'all' | 'domain';
   editing: boolean;
   syncing: boolean;
   onEdit: () => void;
   onCancel: () => void;
-  onPersist: (tabs: DeploymentMappingTab[], activeTabId: string) => void;
+  onPersist: (tabs: DeploymentMappingTab[], activeTabId: string, activeView?: 'mapping' | 'report') => void;
   onDisplayChange: (display: 'all' | 'domain') => void;
   onOpenPR: (pr: PR) => void;
   onMappingReportResult: (success: boolean, tabId: string, tabName: string, requestedAt: string, error?: string) => void;
@@ -168,7 +169,7 @@ function deploymentAge(deployment?: KubeDeploymentSummary): string {
   return timestamp ? timeAgo(timestamp) : '';
 }
 
-export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, provider, token, mappingTabs, legacyMappings, preferredContext, preferredTabId, preferredDisplay, editing, syncing, onEdit, onCancel, onPersist, onDisplayChange, onOpenPR, onMappingReportResult, onMappingDiffDetected }: Props) {
+export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, provider, token, mappingTabs, legacyMappings, preferredContext, preferredTabId, preferredView = 'mapping', preferredDisplay, editing, syncing, onEdit, onCancel, onPersist, onDisplayChange, onOpenPR, onMappingReportResult, onMappingDiffDetected }: Props) {
   const [contexts, setContexts] = useState<KubeContext[]>([]);
   const [tabs, setTabs] = useState<DeploymentMappingTab[]>(() => mappingTabs.length ? mappingTabs : [buildLegacyTab(legacyMappings, preferredContext)]);
   const [activeTabId, setActiveTabId] = useState(() => mappingTabs.find((tab) => tab.id === preferredTabId)?.id ?? mappingTabs[0]?.id ?? 'mapping-default');
@@ -188,8 +189,9 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
   const [refreshKey, setRefreshKey] = useState(0);
   const [reportSnapshot, setReportSnapshot] = useState<MappingReportSnapshot | null>(null);
   const [reportOpen, setReportOpen] = useState(false);
+  const reportOpenRef = useRef(reportOpen);
+  reportOpenRef.current = reportOpen;
   const [reportLoading, setReportLoading] = useState(false);
-  const completedRefreshKey = useRef(0);
   const preloadAttempted = useRef(new Set<string>());
   const [search, setSearch] = useState('');
   const [mappingDisplay, setMappingDisplay] = useState<'all' | 'domain'>(preferredDisplay);
@@ -229,6 +231,10 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
   tabsRef.current = tabs;
   reposRef.current = repos;
   baseBranchRef.current = baseBranch;
+
+  const persistState = (nextTabs: DeploymentMappingTab[], nextActiveTabId = activeTabId, activeView: 'mapping' | 'report' = reportOpenRef.current ? 'report' : 'mapping') => {
+    onPersist(nextTabs, nextActiveTabId, activeView);
+  };
 
   useEffect(() => setMappingDisplay(preferredDisplay), [preferredDisplay]);
   const mappingForDetails = draft.find((item) => item.id === detailMappingId)
@@ -303,9 +309,13 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
   useEffect(() => {
     let cancelled = false;
     window.api.loadCurrentMappingReport(workspaceId).then((report) => {
-      if (cancelled || !report) return;
+      if (cancelled) return;
+      if (!report) {
+        if (preferredView === 'report') persistState(tabs, activeTabId, 'mapping');
+        return;
+      }
       setReportSnapshot(report as MappingReportSnapshot);
-      setReportOpen(true);
+      if (preferredView === 'report') setReportOpen(true);
     }).catch(() => undefined);
     return () => { cancelled = true; };
   }, [workspaceId]);
@@ -330,7 +340,7 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
     setTabs(nextTabs);
     setActiveTabId(nextActiveId);
     if (nextActiveId !== activeTabId) setDomainFilterIds(null);
-    onPersist(nextTabs, nextActiveId);
+    persistState(nextTabs, nextActiveId);
   };
 
   const commitDomains = (domains: DeploymentMappingDomain[], rows = activeTab?.mappings ?? []) => {
@@ -434,7 +444,7 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
       if (tab && !contextExists && fallback) {
         const next = tabsRef.current.map((item) => item.id === tab.id ? { ...item, context: fallback } : item);
         setTabs(next);
-        onPersist(next, tab.id);
+        persistState(next, tab.id);
       }
     }).catch((reason) => { if (live) setError(reason instanceof Error ? reason.message : String(reason)); });
     return () => { live = false; };
@@ -466,7 +476,7 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
         ? { ...tab, lastReleaseDeploymentSnapshot: snapshot }
         : tab);
       setTabs(nextTabs);
-      onPersist(nextTabs, targetTabId);
+      persistState(nextTabs, targetTabId);
     }).catch((reason) => {
       if (live) setLastReleaseError(`Could not load Last release context “${comparisonContext}”: ${reason instanceof Error ? reason.message : String(reason)}`);
     });
@@ -474,8 +484,7 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
   }, [activeTabId, activeTab?.context, activeTab?.lastReleaseContext, contexts, refreshKey]);
 
   useEffect(() => {
-    if (refreshKey === 0 || refreshKey === completedRefreshKey.current) return;
-    completedRefreshKey.current = refreshKey;
+    if (refreshKey === 0) return;
     if (!selectedContext || !contexts.some((context) => context.name === selectedContext)) { setLoading(false); setDeployments([]); setDraft(activeTab?.mappings ?? []); setLoadedMappings(activeTab?.mappings ?? []); if (selectedContext) setError('This Kubernetes context is disabled in DeltaDot. Select an enabled context.'); return; }
     let live = true;
     async function loadSelectedTab() {
@@ -543,7 +552,7 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
           const otherContextRows = tab.mappings.filter((mapping) => mapping.context !== selectedContext);
           const nextTabs = tabsRef.current.map((item) => item.id === tab.id ? { ...item, mappings: [...otherContextRows, ...rowsWithChecks], deploymentSnapshot: items } : item);
           setTabs(nextTabs);
-          onPersist(nextTabs, activeTabId);
+          persistState(nextTabs, activeTabId);
         }
       } catch (reason) {
         if (live) setError(reason instanceof Error ? reason.message : String(reason));
@@ -574,7 +583,7 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
       setDraft((current) => current.map(updateMapping));
       setLoadedMappings((current) => current.map(updateMapping));
     }
-    onPersist(nextTabs, activeTabId);
+    persistState(nextTabs, activeTabId);
     const nextReport = {
       ...reportSnapshot,
       rows: reportSnapshot.rows.map((row) => row.mapping.id === mappingId ? { ...row, mapping: updateMapping(row.mapping) } : row),
@@ -601,7 +610,7 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
       rows: initialRows,
     };
     setReportSnapshot(snapshot);
-    setReportOpen(true);
+    activateReport();
     setReportLoading(true);
 
     try {
@@ -867,7 +876,7 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
       setDraft(rows);
       setLoadedMappings(rows);
     }
-    onPersist(nextTabs, tabId);
+    persistState(nextTabs, tabId);
   };
   useEffect(() => {
     if (activeTab) void preloadEmptyTab(activeTab.id);
@@ -877,7 +886,7 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
     previousContextForLoad.current = tabs.find((tab) => tab.id === id)?.context ?? '';
     setActiveTabId(id);
     setDomainFilterIds(null);
-    onPersist(tabs, id);
+    persistState(tabs, id, 'mapping');
     setSearch('');
     setContextMenu(null);
   };
@@ -976,7 +985,13 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
   const closeReport = () => {
     setReportSnapshot(null);
     setReportOpen(false);
+    persistState(tabs, activeTabId, 'mapping');
     void window.api.saveCurrentMappingReport(workspaceId, null).catch(() => undefined);
+  };
+
+  const activateReport = () => {
+    setReportOpen(true);
+    persistState(tabs, activeTabId, 'report');
   };
 
   return <section className={`mapping-view ${hiddenMappingColumns.map((id) => `mapping-hide-column-${id}`).join(' ')}`}>
@@ -999,7 +1014,7 @@ export function MappingView({ workspaceId, repos, baseBranch, releaseBranch, pro
       <div className="mapping-tabs" role="tablist" aria-label="Mapping tabs">{tabs.map((tab) => <div key={tab.id} className={`mapping-tab-shell ${!reportOpen && tab.id === activeTab?.id ? 'active' : ''}`}>
         <button type="button" role="tab" aria-selected={!reportOpen && tab.id === activeTab?.id} className="mapping-tab" disabled={editing || !!drawerDraft || !!tabEditor} onClick={() => activateTab(tab.id)}><span>{tab.name}</span></button>
       </div>)}{reportSnapshot && <div className={`mapping-tab-shell mapping-report-tab ${reportOpen ? 'active' : ''}`}>
-        <button type="button" role="tab" aria-selected={reportOpen} className="mapping-tab" onClick={() => setReportOpen(true)}><span>Report · {reportSnapshot.title}</span></button>
+        <button type="button" role="tab" aria-selected={reportOpen} className="mapping-tab" onClick={activateReport}><span>Report · {reportSnapshot.title}</span></button>
         <button type="button" className="mapping-report-tab-close" aria-label="Close report tab" title="Close report tab" onClick={closeReport}>×</button>
       </div>}</div>
       <div className="mapping-tab-actions">

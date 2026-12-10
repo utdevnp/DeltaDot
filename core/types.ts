@@ -324,6 +324,7 @@ export interface AppConfig {
   mappingContext?: string;
   deploymentMappingTabs?: DeploymentMappingTab[];
   activeDeploymentMappingTab?: string;
+  activeDeploymentMappingView?: 'mapping' | 'report';
   deploymentMappingView?: 'all' | 'domain';
 }
 
