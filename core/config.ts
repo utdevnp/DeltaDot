@@ -130,6 +130,7 @@ export function resolveCliConfig(cliOpts: { path?: string; base?: string; releas
     theme:        savedCfg.theme        ?? 'system',
     hiddenNavItems: savedCfg.hiddenNavItems ?? ['config', 'prs', 'review', 'mapping', 'infrastructure'],
     defaultView:  savedCfg.defaultView  ?? 'list',
+    activeDeploymentMappingView: savedCfg.activeDeploymentMappingView ?? 'mapping',
     deploymentMappingView: savedCfg.deploymentMappingView ?? 'all',
   };
 

@@ -310,6 +310,7 @@ ipcMain.handle('initialize', async (_event, cliArgs: Partial<AppConfig>) => {
     theme: (savedCfg.theme ?? 'system') as ThemeMode,
     hiddenNavItems: savedCfg.hiddenNavItems ?? ['config', 'prs', 'review', 'mapping', 'infrastructure'],
     defaultView: (savedCfg.defaultView ?? 'list') as 'list' | 'prs',
+    activeDeploymentMappingView: savedCfg.activeDeploymentMappingView ?? 'mapping',
   };
   currentConfig = merged;
   return merged;

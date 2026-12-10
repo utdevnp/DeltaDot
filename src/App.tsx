@@ -3962,6 +3962,7 @@ export function App() {
             legacyMappings={cfg.deploymentMappings ?? []}
             preferredContext={cfg.mappingContext}
             preferredTabId={notificationMappingTabId || cfg.activeDeploymentMappingTab}
+            preferredView={notificationMappingTabId ? 'mapping' : (cfg.activeDeploymentMappingView ?? 'mapping')}
             preferredDisplay={cfg.deploymentMappingView ?? 'all'}
             editing={mappingEditing}
             syncing={isSyncing}
@@ -3977,7 +3978,7 @@ export function App() {
                 ? window.api.saveWorkspaceConfig(activeWorkspaceId, nextCfg)
                 : window.api.saveConfig(nextCfg));
             }}
-            onPersist={(deploymentMappingTabs: DeploymentMappingTab[], activeDeploymentMappingTab: string) => {
+            onPersist={(deploymentMappingTabs: DeploymentMappingTab[], activeDeploymentMappingTab: string, activeDeploymentMappingView) => {
               // Notification navigation can select a specific mapping tab once.
               // After any tab state is persisted, let the workspace's saved active tab win.
               setNotificationMappingTabId('');
@@ -3986,6 +3987,7 @@ export function App() {
                 ...cfg,
                 deploymentMappingTabs,
                 activeDeploymentMappingTab,
+                activeDeploymentMappingView: activeDeploymentMappingView ?? cfg.activeDeploymentMappingView ?? 'mapping',
                 deploymentMappings: deploymentMappingTabs.flatMap((tab) => tab.mappings),
                 mappingContext: activeTab?.context ?? cfg.mappingContext,
               };
