@@ -7,6 +7,7 @@ interface AppNavProps {
   onNavigate: (view: 'list' | 'prs' | 'review' | 'k8s' | 'mapping' | 'infrastructure') => void;
   onHome: () => void;
   onOpenSettings: () => void;
+  hiddenItems?: Array<'dashboard' | 'list' | 'prs' | 'review' | 'k8s' | 'mapping' | 'infrastructure' | 'config'>;
 }
 
 type NavItem = { view: 'list' | 'prs' | 'review' | 'k8s' | 'mapping' | 'infrastructure' | 'config'; label: string; icon: React.ReactNode };
@@ -28,7 +29,7 @@ function isActive(itemView: NavItem['view'], currentView: View): boolean {
   return currentView === itemView;
 }
 
-export function AppNav({ currentView, onNavigate, onHome, onOpenSettings }: AppNavProps) {
+export function AppNav({ currentView, onNavigate, onHome, onOpenSettings, hiddenItems = ['config', 'prs', 'review', 'mapping', 'infrastructure'] }: AppNavProps) {
   const [collapsed, setCollapsed] = useState(true);
 
   const toggleCollapsed = () => setCollapsed((current) => !current);
@@ -43,15 +44,15 @@ export function AppNav({ currentView, onNavigate, onHome, onOpenSettings }: AppN
         </button>
       </div>
       <div className="app-nav-items">
-      <button className={`app-nav-item app-nav-dashboard ${currentView === 'home' ? 'active' : ''}`} type="button" aria-label="Dashboard" title="Dashboard" onClick={onHome}>
+      {!hiddenItems.includes('dashboard') && <button className={`app-nav-item app-nav-dashboard ${currentView === 'home' ? 'active' : ''}`} type="button" aria-label="Dashboard" title="Dashboard" onClick={onHome}>
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="m3 10 9-7 9 7" />
           <path d="M5 9v11h14V9" />
           <path d="M9 20v-6h6v6" />
         </svg>
         <span>Dashboard</span>
-      </button>
-        {navItems.map((item) => (
+      </button>}
+        {navItems.filter((item) => !hiddenItems.includes(item.view)).map((item) => (
           <button
             key={item.view}
             type="button"

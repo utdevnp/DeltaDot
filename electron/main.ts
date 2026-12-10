@@ -28,12 +28,13 @@ import { commitLocalChanges, discardAllLocalChanges, discardLocalFile, fetchRepo
 import { forceReplaceRepo } from '../core/force-fetch.js';
 import { getRemoteUrl, getCompareUrl, getPRsUrl, getCommitUrl } from '../core/remote.js';
 import { getRemoteOwnerRepo, fetchPRs, fetchPRDetail, createPRComment, approvePR, detectProviderFromRemote } from '../core/pr.js';
+import { fetchGitHubSecurityAlerts } from '../core/services/github-security.js';
 import { fetchJiraIssue, extractJiraIssueKey } from '../core/services/tasks/jira.js';
 import { fetchAIReview, streamAIReview } from '../core/services/ai/review.js';
 import { getKubeContexts, getKubeNamespaces, getKubeDeployments, getKubeDeploymentDetail, getKubeResourceExists, getKubeDeploymentPods, getKubePodLogs, streamKubePodLogs, getKubeResources, restartKubeDeployment, restartAllKubeDeployments, deleteKubeJob, deleteKubeResource, describeKubeResource } from '../core/k8s.js';
 import { loadKubeContextSettings, saveKubeContextSettings } from '../core/kube-context-settings.js';
 import { database, initializeDatabase } from '../core/sqlite-storage.js';
-import type { AppConfig, AppNotification, RepoState, CacheFile, Provider, ThemeMode, Workspace, KubeResourceKind, KubeContextSettings, ForceFetchPreflight, InfraProfile, InfraScopeMap, InfraSimulationRun, InfraSimulatorSettings, InfraTokenProfile, InfraScenario, NotificationOperation, NotificationPreferences } from '../core/types.js';
+import type { AppConfig, AppNotification, RepoState, CacheFile, PR, Provider, ThemeMode, Workspace, KubeResourceKind, KubeContextSettings, ForceFetchPreflight, InfraProfile, InfraScopeMap, InfraSimulationRun, InfraSimulatorSettings, InfraTokenProfile, InfraScenario, NotificationOperation, NotificationPreferences, JiraPRSearch } from '../core/types.js';
 import { parseInfraScopeMapJson } from '../core/infra-scope-map.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -41,6 +42,73 @@ const __dirname = dirname(__filename);
 
 let mainWindow: BrowserWindow | null = null;
 const kubeLogStreams = new Map<string, AbortController>();
+const activeJiraSearches = new Set<string>();
+const jiraSearchDelay: Record<Provider, number> = { github: 5000, gitlab: 1000, bitbucket: 3600 };
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+type JiraSearchRequest = { workspace: string; key: string; repos: Array<{ path: string; name: string }>; provider?: Provider; token: string; jiraConfig: { url: string; email: string; apiToken: string }; retry?: boolean };
+
+async function runJiraPRSearch(request: JiraSearchRequest): Promise<void> {
+  const { workspace, key } = request;
+  const jobId = `${workspace}:${key}`;
+  if (activeJiraSearches.has(jobId)) return;
+  activeJiraSearches.add(jobId);
+  try {
+    const previous = request.retry ? database().loadJiraPRSearch(workspace, key) : null;
+    const jira = previous?.jira ?? await fetchJiraIssue(request.jiraConfig, key);
+    const repos: JiraPRSearch['repos'] = request.repos.map((repo) => {
+      const old = previous?.repos.find((item) => item.path === repo.path);
+      return {
+        ...repo,
+        status: (request.retry && old?.status === 'completed' ? 'completed' : 'pending') as 'pending' | 'completed' | 'failed',
+        error: undefined,
+      };
+    });
+    const saved: JiraPRSearch = { workspace, key, jira, prs: previous?.prs ?? [], repos, status: 'running', startedAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+    database().saveJiraPRSearch(saved);
+    const candidates = repos.filter((repo) => repo.status !== 'completed');
+    for (const [index, repo] of candidates.entries()) {
+      let repoProvider: Provider = request.provider ?? 'github';
+      try {
+        const remote = await getRemoteOwnerRepo(repo.path);
+        if (!remote) throw new Error('Could not detect repository remote.');
+        const remoteUrl = await getRemoteUrl(repo.path);
+        const provider = request.provider ?? detectProviderFromRemote(remoteUrl);
+        repoProvider = provider;
+        const page = await fetchPRs(remote.owner, remote.repo, provider, request.token, repo.name, 'all-search', 1, 100, undefined, undefined, net.fetch);
+        const keyLower = key.toLowerCase();
+        const all = page.prs;
+        for (const pr of all.filter((item) => `${item.title} ${item.sourceBranch} ${item.repoName}`.toLowerCase().includes(keyLower))) {
+          try {
+            const detail = await fetchPRDetail(remote.owner, remote.repo, pr.number, provider, request.token);
+            if (`${pr.title} ${pr.sourceBranch} ${pr.repoName} ${detail.description ?? ''}`.toLowerCase().includes(keyLower)) {
+              saved.prs = [...saved.prs.filter((item) => !(item.repoName === pr.repoName && item.number === pr.number)), { ...pr, mergedAt: detail.mergedAt, mergedBy: detail.mergedBy, additions: detail.additions, deletions: detail.deletions, changedFiles: detail.changedFiles }];
+            }
+          } catch { /* Keep title/branch matches available when detail lookup fails. */
+            saved.prs = [...saved.prs.filter((item) => !(item.repoName === pr.repoName && item.number === pr.number)), pr];
+          }
+          await pause(jiraSearchDelay[provider]);
+        }
+        repo.status = 'completed'; delete repo.error;
+      } catch (error) {
+        repo.status = 'failed'; repo.error = error instanceof Error ? error.message : String(error);
+      }
+      saved.updatedAt = new Date().toISOString();
+      saved.status = repos.some((item) => item.status === 'failed') ? 'partial' : 'running';
+      database().saveJiraPRSearch(saved);
+      if (index < candidates.length - 1) await pause(jiraSearchDelay[repoProvider]);
+    }
+    const failed = repos.filter((repo) => repo.status !== 'completed');
+    saved.status = failed.length ? 'partial' : 'completed';
+    saved.updatedAt = new Date().toISOString();
+    database().saveJiraPRSearch(saved);
+    const message = failed.length ? `Found ${saved.prs.length} PR${saved.prs.length === 1 ? '' : 's'}; ${failed.length} repository search${failed.length === 1 ? '' : 'es'} failed: ${failed.map((repo) => repo.name).join(', ')}.` : `${saved.prs.length} PR${saved.prs.length === 1 ? '' : 's'} found across ${repos.length} repositories.`;
+    persistNotification('prs', failed.length ? 'Jira PR search partially complete' : 'Jira PR search complete', message, { view: 'prs', searchedKey: key });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    persistNotification('prs', 'Jira PR search failed', `${key}: ${message}`, { view: 'prs', searchedKey: key });
+  } finally { activeJiraSearches.delete(jobId); }
+}
 
 // The Kubernetes client's undici request can surface an intentional abort as
 // an uncaught exception after the IPC stop handler has completed. Aborting a
@@ -240,6 +308,7 @@ ipcMain.handle('initialize', async (_event, cliArgs: Partial<AppConfig>) => {
     aiModel: savedCfg.aiModel ?? 'gpt-4o',
     aiSystemPrompt: savedCfg.aiSystemPrompt ?? '',
     theme: (savedCfg.theme ?? 'system') as ThemeMode,
+    hiddenNavItems: savedCfg.hiddenNavItems ?? ['config', 'prs', 'review', 'mapping', 'infrastructure'],
     defaultView: (savedCfg.defaultView ?? 'list') as 'list' | 'prs',
   };
   currentConfig = merged;
@@ -325,6 +394,24 @@ ipcMain.handle('load-cache', async (_event, workspace: string, base?: string, re
 ipcMain.handle('save-cache', async (_event, cache: CacheFile) => {
   currentCache = cache;
   await saveCache(cache);
+});
+
+ipcMain.handle('load-open-pr-cache', (_event, workspace: string, repositories: Array<{ path: string; name: string }>) => {
+  return database().loadOpenPRCache(workspace, repositories);
+});
+
+ipcMain.handle('replace-open-pr-cache-for-repo', (_event, workspace: string, repoPath: string, prs: PR[]) => {
+  database().replaceOpenPRCacheForRepo(workspace, repoPath, prs);
+});
+
+ipcMain.handle('list-jira-pr-searches', (_event, workspace: string) => {
+  return database().listJiraPRSearches(workspace);
+});
+ipcMain.handle('load-jira-pr-search', (_event, workspace: string, key: string) => database().loadJiraPRSearch(workspace, key));
+ipcMain.handle('start-jira-pr-search', (_event, request: JiraSearchRequest) => {
+  if (activeJiraSearches.has(`${request.workspace}:${request.key}`)) return { started: false };
+  void runJiraPRSearch(request);
+  return { started: true };
 });
 
 ipcMain.handle('load-current-mapping-report', async (_event, workspaceId: string) => {
@@ -516,6 +603,10 @@ ipcMain.handle('get-remote-owner-repo', async (_event, repoPath: string) => {
 
 ipcMain.handle('fetch-prs', async (_event, owner: string, repo: string, provider: Provider, token: string, repoName?: string, state?: string, page?: number, pageSize?: number, sourceBranch?: string, targetBranch?: string) => {
   return fetchPRs(owner, repo, provider, token, repoName, state, page, pageSize, sourceBranch, targetBranch, net.fetch);
+});
+
+ipcMain.handle('fetch-github-security-alerts', async (_event, owner: string, repo: string, token: string) => {
+  return fetchGitHubSecurityAlerts(owner, repo, token, net.fetch);
 });
 
 ipcMain.handle('fetch-pr-detail', async (_event, owner: string, repo: string, prNumber: number, provider: Provider, token: string) => {
@@ -757,6 +848,7 @@ ipcMain.handle('activate-workspace', async (_event, id: string) => {
   // Theme is always global — restore it from the global config, never per-workspace
   const globalCfg = await loadGlobalConfig();
   if (globalCfg?.theme) config.theme = globalCfg.theme;
+  config.hiddenNavItems = globalCfg?.hiddenNavItems ?? ['config', 'prs', 'review', 'mapping', 'infrastructure'];
   currentConfig = config;
   return config;
 });
@@ -805,7 +897,7 @@ ipcMain.handle('get-commit-url', async (_event, remoteUrl: string, hash: string)
 
 app.whenReady().then(() => {
   try {
-    initializeDatabase();
+    initializeDatabase().interruptRunningJiraPRSearches();
   } catch (error) {
     console.error('[DeltaDot] Failed to initialize SQLite storage.', error);
     dialog.showErrorBox('DeltaDot storage error', error instanceof Error ? error.message : String(error));

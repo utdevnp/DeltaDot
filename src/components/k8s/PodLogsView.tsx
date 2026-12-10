@@ -33,9 +33,11 @@ function decodeJsonValue(value: unknown, depth = 0): unknown {
   const candidates = [trimmed];
   // Container runtimes sometimes prefix JSON with a timestamp/stream marker,
   // e.g. `stdout F {"message": ...}`. Try the JSON payload after that prefix.
-  for (let index = 0; index < trimmed.length; index += 1) {
-    if (trimmed[index] === '{' || trimmed[index] === '[' || trimmed[index] === '"') candidates.push(trimmed.slice(index));
-  }
+  const payloadStart = ['{', '[', '"']
+    .map((marker) => trimmed.indexOf(marker))
+    .filter((index) => index > 0)
+    .sort((a, b) => a - b)[0] ?? -1;
+  if (payloadStart > 0) candidates.push(trimmed.slice(payloadStart));
   for (const candidate of candidates) {
     try {
       const decoded = JSON.parse(candidate) as unknown;
@@ -91,6 +93,7 @@ export interface PodLogsViewProps {
   onClose: () => void;
   onToggleWatch: (enabled: boolean) => void;
   onRefresh: () => void;
+  onLoadPrevious: () => void;
   onDownload: (mode: DownloadMode, content: string) => void;
   onClearLogs: () => void;
   onToggleWrap: (enabled: boolean) => void;
@@ -119,8 +122,9 @@ function StreamDot({ status }: { status: NonNullable<KubeWorkloadTab['streamStat
   return <span style={{ width: 7, height: 7, borderRadius: '50%', background: color, boxShadow: status === 'connected' ? 'var(--glow-cyan)' : 'none', animation: status === 'connected' || status === 'reconnecting' || status === 'connecting' ? 'k8s-refresh-pulse 1.2s ease-in-out infinite' : 'none' }} aria-hidden="true" />;
 }
 
-export function PodLogsView({ tab, onClose, onToggleWatch, onRefresh, onDownload, onClearLogs, onToggleWrap }: PodLogsViewProps) {
+export function PodLogsView({ tab, onClose, onToggleWatch, onRefresh, onLoadPrevious, onDownload, onClearLogs, onToggleWrap }: PodLogsViewProps) {
   const logRef = useRef<HTMLPreElement>(null);
+  const previousScrollRef = useRef<{ height: number; top: number } | null>(null);
   const [query, setQuery] = useState('');
   const [matchIndex, setMatchIndex] = useState(0);
   const [downloadOpen, setDownloadOpen] = useState(false);
@@ -129,6 +133,12 @@ export function PodLogsView({ tab, onClose, onToggleWatch, onRefresh, onDownload
   const [showPreviousLogs, setShowPreviousLogs] = useState(false);
   const [selectedLevels, setSelectedLevels] = useState<Set<LogLevel>>(() => new Set(LOG_LEVELS));
   const [viewMode, setViewMode] = useState<'table' | 'raw'>('raw');
+  const [logEntries, setLogEntries] = useState<ParsedLogEntry[]>([]);
+  const [parsingLogs, setParsingLogs] = useState(false);
+  const tableScrollRef = useRef<HTMLDivElement>(null);
+  const tableScrollTopRef = useRef(0);
+  const parsedTabIdRef = useRef(tab.id);
+  const previousViewModeRef = useRef(viewMode);
   const [selectedEntryId, setSelectedEntryId] = useState<number | null>(null);
   const [detailsWidth, setDetailsWidth] = useState(380);
   const resizeState = useRef<{ startX: number; startWidth: number } | null>(null);
@@ -142,7 +152,52 @@ export function PodLogsView({ tab, onClose, onToggleWatch, onRefresh, onDownload
     if (selectedLevels.size === LOG_LEVELS.length) return loadedLogs;
     return displayedLogs.split('\n').filter((line) => selectedLevels.has(detectLogLevel(line))).join('\n');
   }, [displayedLogs, loadedLogs, selectedLevels]);
-  const logEntries = useMemo(() => visibleLogs.split('\n').filter(Boolean).map((line, index) => parseLogEntry(line, index)), [visibleLogs]);
+  useEffect(() => {
+    const tabChanged = parsedTabIdRef.current !== tab.id;
+    parsedTabIdRef.current = tab.id;
+    if (viewMode !== 'table') {
+      previousViewModeRef.current = viewMode;
+      setLogEntries([]);
+      setParsingLogs(false);
+      return;
+    }
+    const enteringTable = previousViewModeRef.current !== 'table';
+    previousViewModeRef.current = 'table';
+    const lines = visibleLogs.split('\n').filter(Boolean).slice(-1500);
+    let offset = 0;
+    let cancelled = false;
+    let timer = 0;
+    const parsed: ParsedLogEntry[] = [];
+    if (tabChanged) {
+      setLogEntries([]);
+      tableScrollTopRef.current = 0;
+      if (tableScrollRef.current) tableScrollRef.current.scrollTop = 0;
+    }
+    setParsingLogs(lines.length > 0);
+    const parseBatch = () => {
+      if (cancelled) return;
+      const end = Math.min(offset + 80, lines.length);
+      for (; offset < end; offset += 1) parsed.push(parseLogEntry(lines[offset]!, offset));
+      if (offset < lines.length) timer = window.setTimeout(parseBatch, 0);
+      else {
+        setLogEntries(parsed);
+        setParsingLogs(false);
+        requestAnimationFrame(() => {
+          if (!tableScrollRef.current) return;
+          const scrollTop = tabChanged || enteringTable
+            ? tableScrollRef.current.scrollHeight
+            : tableScrollTopRef.current;
+          tableScrollRef.current.scrollTop = scrollTop;
+          tableScrollTopRef.current = scrollTop;
+        });
+      }
+    };
+    timer = window.setTimeout(parseBatch, 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [tab.id, visibleLogs, viewMode]);
   const queryEntries = useMemo(() => {
     if (!normalizedQuery) return logEntries;
     return logEntries.filter((entry) => entry.raw.toLowerCase().includes(normalizedQuery));
@@ -167,8 +222,15 @@ export function PodLogsView({ tab, onClose, onToggleWatch, onRefresh, onDownload
   }, [normalizedQuery, matchIndex]);
 
   useEffect(() => {
+    if (tab.logsLoadingPrevious) return;
+    if (previousScrollRef.current && logRef.current) {
+      const { height, top } = previousScrollRef.current;
+      logRef.current.scrollTop = top + logRef.current.scrollHeight - height;
+      previousScrollRef.current = null;
+      return;
+    }
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
-  }, [tab.logs]);
+  }, [tab.logs, tab.logsLoadingPrevious]);
 
   useEffect(() => {
     const onPointerMove = (event: PointerEvent) => {
@@ -186,6 +248,11 @@ export function PodLogsView({ tab, onClose, onToggleWatch, onRefresh, onDownload
     setPreviousLogs(loadedLogs);
     setShowPreviousLogs(false);
     onClearLogs();
+  };
+
+  const loadPreviousLogs = () => {
+    if (logRef.current) previousScrollRef.current = { height: logRef.current.scrollHeight, top: logRef.current.scrollTop };
+    onLoadPrevious();
   };
 
   let renderedMatchIndex = 0;
@@ -214,7 +281,7 @@ export function PodLogsView({ tab, onClose, onToggleWatch, onRefresh, onDownload
 
   return <div style={{ flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column', background: 'var(--bg-primary)' }}>
     <div style={{ padding: '10px 16px', borderBottom: '1px solid var(--border)', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', flexShrink: 0 }}>
-      <div style={{ minWidth: 150, marginRight: 4 }}><div style={{ color: 'var(--text-primary)', fontSize: 14, fontWeight: 650 }}>Pod logs</div><div style={{ color: 'var(--text-dim)', font: '10px var(--font-mono)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{tab.namespace}/{tab.name}{tab.container ? ` · ${tab.container}` : ''}</div></div>
+      <div style={{ minWidth: 150, marginRight: 4 }}><div style={{ color: 'var(--text-primary)', fontSize: 14, fontWeight: 650 }}>Pod logs</div><div style={{ color: 'var(--text-dim)', font: '10px var(--font-mono)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{tab.context}/{tab.name}</div></div>
       <div style={{ flex: 1 }} />
       <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginLeft: 'auto' }}>
       <label style={{ display: 'flex', alignItems: 'center', gap: 7, flex: '0 1 330px', width: 330, minWidth: 205, padding: '5px 6px 5px 9px', border: '1px solid var(--border)', borderRadius: 6, background: 'var(--bg-secondary)', color: 'var(--text-dim)' }}><span aria-hidden="true">⌕</span><input type="search" value={query} onChange={(e) => { setQuery(e.target.value); setMatchIndex(0); }} placeholder="Search log lines" aria-label="Search pod logs" style={{ width: '100%', border: 0, outline: 0, background: 'transparent', color: 'var(--text-primary)', fontFamily: 'inherit', fontSize: 11 }} />{normalizedQuery && <><span style={{ whiteSpace: 'nowrap', fontSize: 10 }}>{matchCount ? `${matchIndex + 1}/${matchCount}` : '0 matches'}</span><button type="button" onClick={() => matchCount && setMatchIndex((index) => (index - 1 + matchCount) % matchCount)} disabled={!matchCount} aria-label="Previous log match" title="Previous match" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 23, height: 23, flexShrink: 0, border: '1px solid var(--border)', borderRadius: 4, background: 'var(--bg-tertiary)', color: matchCount ? 'var(--text-secondary)' : 'var(--text-dim)', cursor: matchCount ? 'pointer' : 'default', padding: 0 }}><MatchChevron direction="up" /></button><button type="button" onClick={() => matchCount && setMatchIndex((index) => (index + 1) % matchCount)} disabled={!matchCount} aria-label="Next log match" title="Next match" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 23, height: 23, flexShrink: 0, border: '1px solid var(--border-blue)', borderRadius: 4, background: matchCount ? 'var(--tint-blue)' : 'var(--bg-tertiary)', color: matchCount ? 'var(--accent-blue)' : 'var(--text-dim)', cursor: matchCount ? 'pointer' : 'default', padding: 0 }}><MatchChevron direction="down" /></button></>}</label>
@@ -232,13 +299,15 @@ export function PodLogsView({ tab, onClose, onToggleWatch, onRefresh, onDownload
         <button type="button" onClick={() => setSelectedLevels(new Set(LOG_LEVELS))} style={{ minWidth: 48, padding: '4px 9px', border: '1px solid var(--border-blue)', borderRadius: 10, background: selectedLevels.size === LOG_LEVELS.length ? 'var(--tint-blue)' : 'var(--bg-tertiary)', color: selectedLevels.size === LOG_LEVELS.length ? 'var(--accent-blue)' : 'var(--text-secondary)', cursor: 'pointer', fontFamily: 'inherit', fontSize: 10 }}>All</button>
         {LOG_LEVELS.map((level) => <button key={level} type="button" onClick={() => toggleLevel(level)} aria-pressed={selectedLevels.has(level)} style={{ minWidth: 52, padding: '4px 9px', border: `1px solid ${selectedLevels.has(level) ? levelColor[level] : 'var(--border)'}`, borderRadius: 10, background: selectedLevels.has(level) ? `color-mix(in srgb, ${levelColor[level]} 12%, transparent)` : 'var(--bg-tertiary)', color: selectedLevels.has(level) ? levelColor[level] : 'var(--text-dim)', cursor: 'pointer', fontFamily: 'inherit', fontSize: 10 }}>{LOG_LEVEL_LABELS[level]}</button>)}
         <span style={{ color: 'var(--text-dim)', fontSize: 10, marginLeft: 4 }}>{visibleLogs ? `${visibleLogs.split('\n').length} lines` : '0 lines'}</span>
+        {tab.logsHasMore && <button type="button" onClick={loadPreviousLogs} disabled={tab.logsLoadingPrevious} style={{ ...buttonStyle(false), opacity: tab.logsLoadingPrevious ? 0.65 : 1, cursor: tab.logsLoadingPrevious ? 'wait' : 'pointer' }}>{tab.logsLoadingPrevious ? 'Loading previous…' : '↑ Load previous logs'}</button>}
       </div>
     </div>
     {tab.loading ? <div className="state-message">Loading pod logs...</div> : !tab.logs && tab.error ? <div className="state-message error">{tab.error}</div> : <>{tab.error && <div className="k8s-inline-warning">{tab.error}</div>}{previousLogs && !showPreviousLogs && <button type="button" onClick={() => setShowPreviousLogs(true)} style={{ margin: '8px 18px 0', alignSelf: 'flex-start', ...buttonStyle(false) }}>↑ Show previous logs</button>}{viewMode === 'raw' ? <pre ref={logRef} onScroll={(event) => { if (event.currentTarget.scrollTop <= 4 && previousLogs && !showPreviousLogs) setShowPreviousLogs(true); }} style={{ flex: 1, minHeight: 0, overflow: 'auto', margin: 0, padding: 18, color: 'var(--log-text)', background: 'var(--log-bg)', font: '12px/1.55 var(--font-mono)', whiteSpace: tab.wrap ? 'pre-wrap' : 'pre', wordBreak: tab.wrap ? 'break-word' : 'normal', userSelect: 'text' }}>{displayedLogs ? highlightedLogs : 'No logs available.'}</pre> : <div style={{ display: 'flex', flex: 1, minHeight: 0, overflow: 'hidden' }}>
-      <div style={{ flex: 1, minWidth: 0, overflow: 'auto', background: 'var(--bg-primary)' }}>
+      <div ref={tableScrollRef} onScroll={(event) => { tableScrollTopRef.current = event.currentTarget.scrollTop; }} style={{ flex: 1, minWidth: 0, overflow: 'auto', background: 'var(--bg-primary)' }}>
         <div style={{ display: 'grid', gridTemplateColumns: '28px minmax(150px, 0.35fr) 78px minmax(260px, 1fr)', position: 'sticky', top: 0, zIndex: 1, padding: '8px 14px', borderBottom: '1px solid var(--border-strong)', background: 'var(--bg-secondary)', color: 'var(--text-dim)', fontSize: 10, fontWeight: 650, textTransform: 'uppercase', letterSpacing: '.04em' }}><span>#</span><span>Timestamp</span><span>Level</span><span>Message</span></div>
         {queryEntries.map((entry, index) => <button key={entry.id} type="button" onClick={() => setSelectedEntryId(entry.id)} style={{ display: 'grid', gridTemplateColumns: '28px minmax(150px, 0.35fr) 78px minmax(260px, 1fr)', width: '100%', padding: '8px 14px', border: 0, borderBottom: '1px solid var(--border)', borderLeft: selectedEntry?.id === entry.id ? '3px solid var(--accent-blue)' : '3px solid transparent', background: selectedEntry?.id === entry.id ? 'var(--selection-bg)' : 'transparent', color: 'var(--text-primary)', textAlign: 'left', cursor: 'pointer', font: '11px var(--font-sans)' }}><span style={{ color: 'var(--text-dim)', fontFamily: 'var(--font-mono)' }}>{index + 1}</span><span style={{ color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{entry.timestamp || '—'}</span><span style={{ color: levelColor[entry.level], fontWeight: 650 }}>{LOG_LEVEL_LABELS[entry.level]}</span><span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: tab.wrap ? 'normal' : 'nowrap', wordBreak: tab.wrap ? 'break-word' : 'normal' }}>{valueText(entry.message)}</span></button>)}
-        {!queryEntries.length && <div className="state-message">No matching log entries.</div>}
+        {!queryEntries.length && <div className="state-message">{parsingLogs ? 'Preparing log table…' : 'No matching log entries.'}</div>}
+        {parsingLogs && queryEntries.length > 0 && <div className="state-message">Preparing more log entries…</div>}
       </div>
       <div
         role="separator"

@@ -18,7 +18,7 @@ interface ConfigDialogProps {
   onNotificationPreferencesChange: (preferences: NotificationPreferences) => Promise<void> | void;
 }
 
-type ConfigTab = 'workspace' | 'git' | 'jira' | 'ai' | 'appearance' | 'notifications' | 'shortcuts' | 'advanced';
+type ConfigTab = 'workspace' | 'git' | 'jira' | 'ai' | 'appearance' | 'navigation' | 'notifications' | 'shortcuts' | 'advanced';
 
 const SENSITIVE_FIELDS: ConfigField[] = ['token', 'jiraApiToken', 'aiApiKey'];
 
@@ -28,6 +28,7 @@ const TABS: { id: ConfigTab; label: string }[] = [
   { id: 'jira', label: 'Task / Jira' },
   { id: 'ai', label: 'AI Review' },
   { id: 'appearance', label: 'Appearance' },
+  { id: 'navigation', label: 'Navigation' },
   { id: 'notifications', label: 'Notifications' },
   { id: 'shortcuts', label: 'Shortcuts' },
   { id: 'advanced', label: 'Advanced' },
@@ -39,6 +40,7 @@ const TAB_FIELDS: Record<ConfigTab, ConfigField[]> = {
   jira: ['taskProvider', 'jiraUrl', 'jiraEmail', 'jiraApiToken'],
   ai: ['aiProvider', 'aiApiKey', 'aiApiUrl', 'aiModel', 'aiSystemPrompt'],
   appearance: ['theme'],
+  navigation: [],
   notifications: [],
   shortcuts: [],
   advanced: [],
@@ -50,6 +52,7 @@ const TAB_ICONS: Record<ConfigTab, string> = {
   jira: '',
   ai: '',
   appearance: '',
+  navigation: '',
   notifications: '',
   shortcuts: '',
   advanced: '',
@@ -84,7 +87,8 @@ const DROPDOWN_OPTIONS: Partial<Record<ConfigField, { value: string; label: stri
 };
 
 export function ConfigDialog({ config, onSave, onClose, onBrowseWorkspace, onCreateWorkspace, onDuplicateWorkspace, workspaces = [], activeWorkspaceId, onEditWorkspace, onDeleteWorkspace, notificationPreferences, onNotificationPreferencesChange, fullPage = false }: ConfigDialogProps) {
-  const [form, setForm] = useState<AppConfig>({ ...config });
+  const defaultHiddenNavItems: NonNullable<AppConfig['hiddenNavItems']> = ['config', 'prs', 'review', 'mapping', 'infrastructure'];
+  const [form, setForm] = useState<AppConfig>({ ...config, hiddenNavItems: config.hiddenNavItems ?? defaultHiddenNavItems });
   const [activeTab, setActiveTab] = useState<ConfigTab>('workspace');
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -502,6 +506,38 @@ export function ConfigDialog({ config, onSave, onClose, onBrowseWorkspace, onCre
                 Configure AI-powered code review. The PR diff combined with the Jira ticket description is sent to the AI provider for analysis. Supports OpenAI, Anthropic, Gemini, Ollama (local), and OpenRouter.
               </div>
             )}
+
+            {activeTab === 'navigation' && <section className="settings-navigation" aria-label="Sidebar navigation settings">
+              <div className="settings-navigation-header">
+                <div><strong>Sidebar navigation</strong><span>Choose which sections appear in the main menu. Hidden sections remain available through shortcuts and other entry points.</span></div>
+                <button type="button" className="settings-navigation-reset" onClick={() => setForm((previous) => ({ ...previous, hiddenNavItems: [...defaultHiddenNavItems] }))}>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 2.6-6.4L3 8"/><path d="M3 3v5h5"/></svg>
+                  <span>Reset to defaults</span>
+                </button>
+              </div>
+              <div className="settings-navigation-list">
+              {([
+                ['dashboard', 'Dashboard'],
+                ['list', 'Repositories'],
+                ['prs', 'Pull requests'],
+                ['review', 'AI review'],
+                ['k8s', 'Kubernetes'],
+                ['mapping', 'Deployment Mapping'],
+                ['infrastructure', 'Infrastructure Simulator'],
+                ['config', 'Settings'],
+              ] as const).map(([id, label]) => {
+                const hidden = (form.hiddenNavItems ?? defaultHiddenNavItems).includes(id);
+                return <label className="settings-notification-row settings-navigation-row" key={id}>
+                  <span><strong>{label}</strong><small>{hidden ? 'Hidden from the sidebar' : 'Shown in the sidebar'}</small></span>
+                  <input type="checkbox" checked={!hidden} aria-label={`Show ${label} in sidebar`} onChange={(event) => {
+                    const current = form.hiddenNavItems ?? defaultHiddenNavItems;
+                    const hiddenNavItems = event.target.checked ? current.filter((item) => item !== id) : [...current, id];
+                    setForm((previous) => ({ ...previous, hiddenNavItems }));
+                  }} />
+                </label>;
+              })}
+              </div>
+            </section>}
 
             {renderInactiveInfo()}
 

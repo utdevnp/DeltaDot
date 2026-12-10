@@ -3,9 +3,9 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync
 import { dirname, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
-import type { AppConfig, AppNotification, CacheFile, DeploymentMappingTab, InfraProfile, InfraScopeMap, InfraSimulationRun, InfraSimulatorSettings, InfraTokenProfile, InfraScenario, KubeContextSettings, NotificationOperation, NotificationPreferences, PR, RepoState, Workspace } from './types.js';
+import type { AppConfig, AppNotification, CacheFile, DeploymentMappingTab, InfraProfile, InfraScopeMap, InfraSimulationRun, InfraSimulatorSettings, InfraTokenProfile, InfraScenario, KubeContextSettings, NotificationOperation, NotificationPreferences, PR, RepoState, Workspace, JiraPRSearch } from './types.js';
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 7;
 const DEFAULT_DB_PATH = join(homedir(), '.deltadot', 'deltadot.sqlite');
 const DEFAULT_LEGACY_ROOT = join(homedir(), '.deltadot');
 
@@ -103,6 +103,23 @@ export class DeltaDotDatabase {
         PRIMARY KEY (workspace, position)
       );
       CREATE INDEX IF NOT EXISTS prs_by_repository ON prs(workspace, repo_name, pr_number);
+      CREATE TABLE IF NOT EXISTS open_pr_cache (
+        workspace TEXT NOT NULL,
+        repo_path TEXT NOT NULL,
+        pr_number INTEGER NOT NULL,
+        position INTEGER NOT NULL,
+        pr_json TEXT NOT NULL,
+        PRIMARY KEY (workspace, repo_path, pr_number)
+      );
+      CREATE INDEX IF NOT EXISTS open_pr_cache_by_workspace ON open_pr_cache(workspace, repo_path, position);
+      CREATE TABLE IF NOT EXISTS open_pr_cache_migrations (
+        workspace TEXT PRIMARY KEY
+      );
+      CREATE TABLE IF NOT EXISTS jira_pr_searches (
+        workspace TEXT NOT NULL, jira_key TEXT NOT NULL, search_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL, PRIMARY KEY(workspace, jira_key)
+      );
+      CREATE INDEX IF NOT EXISTS jira_pr_searches_recent ON jira_pr_searches(workspace, updated_at DESC);
       CREATE TABLE IF NOT EXISTS ai_reviews (
         workspace TEXT NOT NULL,
         review_key TEXT NOT NULL,
@@ -326,6 +343,8 @@ export class DeltaDotDatabase {
         created_at=excluded.created_at, requested_at=excluded.requested_at, read_at=excluded.read_at, destination_json=excluded.destination_json, operation_id=excluded.operation_id`)
       .run(notification.id, notification.category, notification.title, notification.message, notification.createdAt,
         notification.requestedAt ?? null, notification.readAt, json(notification.destination), operationId ?? null);
+    const notificationCutoff = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString();
+    this.db.prepare('DELETE FROM notifications WHERE created_at < ?').run(notificationCutoff);
     this.db.prepare(`DELETE FROM notifications WHERE id IN (SELECT id FROM notifications ORDER BY created_at DESC LIMIT -1 OFFSET 500)`).run();
   }
 
@@ -503,6 +522,68 @@ export class DeltaDotDatabase {
     return cache;
   }
 
+  loadOpenPRCache(workspace: string, repositories: Array<{ path: string; name: string }>): PR[] {
+    const migrated = this.db.prepare('SELECT 1 FROM open_pr_cache_migrations WHERE workspace=?').get(workspace);
+    if (!migrated && repositories.length > 0) {
+      this.transaction(() => {
+        const pathsByName = new Map<string, string[]>();
+        for (const repository of repositories) {
+          const paths = pathsByName.get(repository.name) ?? [];
+          paths.push(repository.path);
+          pathsByName.set(repository.name, paths);
+        }
+        const legacyPRs = this.db.prepare('SELECT pr_json FROM prs WHERE workspace=? ORDER BY position').all(workspace) as Array<{ pr_json: string }>;
+        const insert = this.db.prepare('INSERT OR IGNORE INTO open_pr_cache(workspace, repo_path, pr_number, position, pr_json) VALUES(?, ?, ?, ?, ?)');
+        const positions = new Map<string, number>();
+        for (const row of legacyPRs) {
+          const pr = JSON.parse(row.pr_json) as PR;
+          if (!['open', 'opened'].includes(pr.state.toLowerCase())) continue;
+          const paths = pathsByName.get(pr.repoName) ?? [];
+          if (paths.length !== 1) continue;
+          const repoPath = paths[0]!;
+          const position = positions.get(repoPath) ?? 0;
+          positions.set(repoPath, position + 1);
+          insert.run(workspace, repoPath, pr.number, position, json(pr));
+        }
+        this.db.prepare('INSERT OR IGNORE INTO open_pr_cache_migrations(workspace) VALUES(?)').run(workspace);
+      });
+    }
+    return (this.db.prepare('SELECT pr_json FROM open_pr_cache WHERE workspace=? ORDER BY repo_path, position').all(workspace) as Array<{ pr_json: string }>).map((row) => JSON.parse(row.pr_json) as PR);
+  }
+
+  replaceOpenPRCacheForRepo(workspace: string, repoPath: string, prs: PR[]): void {
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM open_pr_cache WHERE workspace=? AND repo_path=?').run(workspace, repoPath);
+      const insert = this.db.prepare('INSERT INTO open_pr_cache(workspace, repo_path, pr_number, position, pr_json) VALUES(?, ?, ?, ?, ?)');
+      prs.forEach((pr, position) => insert.run(workspace, repoPath, pr.number, position, json(pr)));
+      this.db.prepare('INSERT OR IGNORE INTO open_pr_cache_migrations(workspace) VALUES(?)').run(workspace);
+    });
+  }
+
+  saveJiraPRSearch(search: JiraPRSearch): void {
+    this.db.prepare('INSERT INTO jira_pr_searches(workspace,jira_key,search_json,updated_at) VALUES(?,?,?,?) ON CONFLICT(workspace,jira_key) DO UPDATE SET search_json=excluded.search_json,updated_at=excluded.updated_at')
+      .run(search.workspace, search.key, json(search), search.updatedAt);
+  }
+
+  listJiraPRSearches(workspace: string): JiraPRSearch[] {
+    const rows = this.db.prepare('SELECT search_json FROM jira_pr_searches WHERE workspace=? ORDER BY updated_at DESC').all(workspace) as Array<{ search_json: string }>;
+    return rows.map((row) => JSON.parse(row.search_json) as JiraPRSearch);
+  }
+
+  interruptRunningJiraPRSearches(): void {
+    const rows = this.db.prepare("SELECT workspace,jira_key,search_json FROM jira_pr_searches WHERE json_extract(search_json,'$.status')='running'").all() as Array<{ workspace: string; jira_key: string; search_json: string }>;
+    for (const row of rows) {
+      const search = JSON.parse(row.search_json) as JiraPRSearch;
+      search.status = 'interrupted'; search.updatedAt = new Date().toISOString();
+      this.saveJiraPRSearch(search);
+    }
+  }
+
+  loadJiraPRSearch(workspace: string, key: string): JiraPRSearch | null {
+    const row = this.db.prepare('SELECT search_json FROM jira_pr_searches WHERE workspace=? AND jira_key=?').get(workspace, key) as { search_json: string } | undefined;
+    return row ? JSON.parse(row.search_json) as JiraPRSearch : null;
+  }
+
   saveCache(cache: CacheFile): void {
     this.transaction(() => {
       const previous = this.loadCache(cache.workspace);
@@ -516,13 +597,15 @@ export class DeltaDotDatabase {
   }
 
   private writeCache(cache: CacheFile): void {
+    const existingMetadata = this.db.prepare('SELECT has_prs FROM cache_metadata WHERE workspace=?').get(cache.workspace) as { has_prs: number } | undefined;
+    const hasPrs = cache.prs === undefined ? existingMetadata?.has_prs ?? 0 : 1;
     this.db.prepare(`INSERT INTO cache_metadata(workspace, base, release, last_full_sync, has_prs, has_ai_reviews)
       VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(workspace) DO UPDATE SET base=excluded.base, release=excluded.release,
       last_full_sync=excluded.last_full_sync, has_prs=excluded.has_prs, has_ai_reviews=excluded.has_ai_reviews
       WHERE cache_metadata.base != excluded.base OR cache_metadata.release != excluded.release
         OR cache_metadata.last_full_sync != excluded.last_full_sync OR cache_metadata.has_prs != excluded.has_prs
         OR cache_metadata.has_ai_reviews != excluded.has_ai_reviews`)
-      .run(cache.workspace, cache.base, cache.release, cache.lastFullSync, cache.prs === undefined ? 0 : 1, cache.aiReviews === undefined ? 0 : 1);
+      .run(cache.workspace, cache.base, cache.release, cache.lastFullSync, hasPrs, cache.aiReviews === undefined ? 0 : 1);
     const existingRepos = this.db.prepare('SELECT repo_path FROM repo_cache WHERE workspace=?').all(cache.workspace) as Array<{ repo_path: string }>;
     const wantedRepoPaths = new Set(cache.repos.map((repo) => repo.path));
     const deleteRepo = this.db.prepare('DELETE FROM repo_cache WHERE workspace=? AND repo_path=?');
@@ -532,15 +615,16 @@ export class DeltaDotDatabase {
       WHERE repo_cache.position != excluded.position OR repo_cache.state_json != excluded.state_json`);
     cache.repos.forEach((repo, position) => putRepo.run(cache.workspace, repo.path, position, json(repo)));
 
-    const existingPrs = this.db.prepare('SELECT position FROM prs WHERE workspace=?').all(cache.workspace) as Array<{ position: number }>;
-    const prs = cache.prs ?? [];
-    const wantedPrPositions = new Set(prs.map((_pr, position) => position));
-    const deletePr = this.db.prepare('DELETE FROM prs WHERE workspace=? AND position=?');
-    for (const row of existingPrs) if (!wantedPrPositions.has(row.position)) deletePr.run(cache.workspace, row.position);
-    const putPr = this.db.prepare(`INSERT INTO prs(workspace, repo_name, pr_number, position, pr_json) VALUES(?, ?, ?, ?, ?)
-      ON CONFLICT(workspace, position) DO UPDATE SET repo_name=excluded.repo_name, pr_number=excluded.pr_number, pr_json=excluded.pr_json
-      WHERE prs.repo_name != excluded.repo_name OR prs.pr_number != excluded.pr_number OR prs.pr_json != excluded.pr_json`);
-    prs.forEach((pr, position) => putPr.run(cache.workspace, pr.repoName, pr.number, position, json(pr)));
+    if (cache.prs !== undefined) {
+      const existingPrs = this.db.prepare('SELECT position FROM prs WHERE workspace=?').all(cache.workspace) as Array<{ position: number }>;
+      const wantedPrPositions = new Set(cache.prs.map((_pr, position) => position));
+      const deletePr = this.db.prepare('DELETE FROM prs WHERE workspace=? AND position=?');
+      for (const row of existingPrs) if (!wantedPrPositions.has(row.position)) deletePr.run(cache.workspace, row.position);
+      const putPr = this.db.prepare(`INSERT INTO prs(workspace, repo_name, pr_number, position, pr_json) VALUES(?, ?, ?, ?, ?)
+        ON CONFLICT(workspace, position) DO UPDATE SET repo_name=excluded.repo_name, pr_number=excluded.pr_number, pr_json=excluded.pr_json
+        WHERE prs.repo_name != excluded.repo_name OR prs.pr_number != excluded.pr_number OR prs.pr_json != excluded.pr_json`);
+      cache.prs.forEach((pr, position) => putPr.run(cache.workspace, pr.repoName, pr.number, position, json(pr)));
+    }
 
     const existingReviews = this.db.prepare('SELECT review_key FROM ai_reviews WHERE workspace=?').all(cache.workspace) as Array<{ review_key: string }>;
     const reviewEntries = Object.entries(cache.aiReviews ?? {});

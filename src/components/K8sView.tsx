@@ -51,6 +51,7 @@ interface K8sViewProps {
   onClosePodDrilldown: () => void;
   onToggleLogWatch: (enabled: boolean) => void;
   onRefreshLogs: () => void;
+  onLoadPreviousLogs: () => void;
   onDownloadLogs: (mode: 'visible' | 'entire', logContent: string) => void;
   onClearLogs: () => void;
   onToggleLogWrap: (enabled: boolean) => void;
@@ -579,6 +580,33 @@ function ResourceCell({ column, value, warning }: { column: KubeResourceColumn; 
   return <span>{value || '—'}</span>;
 }
 
+function DeploymentPodStatusCell({ status, statusTitle, countsJson, fallback }: { status: string; statusTitle: string; countsJson: string; fallback: string }) {
+  if (status) {
+    const displayStatus = podStatusText(status);
+    return <span style={{ color: podStatusColor(status), fontWeight: 600, whiteSpace: 'nowrap' }} title={statusTitle || displayStatus}>{displayStatus}</span>;
+  }
+  let statuses: Array<[string, number]> = [];
+  try {
+    statuses = Object.entries(JSON.parse(countsJson || '{}') as Record<string, number>);
+  } catch {
+    statuses = [];
+  }
+  if (statuses.length === 0) {
+    const color = fallback === 'No pods' ? 'var(--accent-yellow)' : 'var(--text-dim)';
+    return <span style={{ color }} title={fallback}>{fallback || 'Unknown'}</span>;
+  }
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+      {statuses.map(([status, count]) => {
+        const displayStatus = podStatusText(status);
+        return <span key={status} style={{ color: podStatusColor(status), fontWeight: 600, whiteSpace: 'nowrap' }} title={`${displayStatus}${count > 1 ? ` · ${count} pods` : ''}`}>
+          {displayStatus}{count > 1 ? ` ×${count}` : ''}
+        </span>;
+      })}
+    </span>
+  );
+}
+
 function PodResourceCell({ value, metricsAvailable }: { value: string; metricsAvailable: boolean }) {
   const used = usageResource(value);
   const allocated = allocatedFromUsage(value);
@@ -955,6 +983,8 @@ function ContextTabView({ tab, searchQuery, isProd, onNamespaceChange, onKindCha
         containers={tab.podDrilldown.containers}
         containerStatuses={tab.podDrilldown.containerStatuses}
         selectedContainer={tab.podDrilldown.selectedContainer}
+        loading={tab.podDrilldown.loading}
+        error={tab.podDrilldown.error}
         onClose={onClosePodDrilldown}
         onSelect={onSelectContainer}
         onOpenLogs={onOpenContainerLogs}
@@ -1086,7 +1116,9 @@ function ContextTabView({ tab, searchQuery, isProd, onNamespaceChange, onKindCha
                 </div>
                 {tab.resources.columns.map((c) => (
                   <div className="cell" key={c.key} style={{ ...colStyle(c), fontWeight: c.key === 'name' && selected ? 600 : 400 }}>
-                    {tab.kind === 'pods' && (c.key === 'cpu' || c.key === 'memory')
+                    {tab.kind === 'deployments' && c.key === 'podStatus'
+                      ? <DeploymentPodStatusCell status={item.cells.podStatus ?? ''} statusTitle={item.cells.podStatusTitle ?? ''} countsJson={item.cells.podStatusCounts ?? '{}'} fallback={item.cells.podStatusFallback ?? 'Unknown'} />
+                      : tab.kind === 'pods' && (c.key === 'cpu' || c.key === 'memory')
                       ? <PodResourceCell value={item.cells[c.key] ?? ''} metricsAvailable={item.cells[`${c.key}MetricsAvailable`] === 'true'} />
                       : <ResourceCell column={c} value={item.cells[c.key] ?? ''} warning={c.key === 'cpu' ? item.cells.highCpu === 'true' : c.key === 'memory' ? item.cells.highMemory === 'true' : false} />}
                   </div>
@@ -1269,8 +1301,9 @@ function LegacyPodLogsView({ tab, onClose, onToggleWatch, onWatchInterval, onRef
   );
 }
 
-function PodContainersView({ name, namespace, containers, containerStatuses, selectedContainer, onClose, onSelect, onOpenLogs }: {
+function PodContainersView({ name, namespace, containers, containerStatuses, selectedContainer, loading = false, error, onClose, onSelect, onOpenLogs }: {
   name: string; namespace: string; containers: string[]; containerStatuses?: Record<string, string>; selectedContainer: number;
+  loading?: boolean; error?: string;
   onClose: () => void; onSelect: (i: number) => void; onOpenLogs: (i: number) => void;
 }) {
   return (
@@ -1280,7 +1313,7 @@ function PodContainersView({ name, namespace, containers, containerStatuses, sel
         <div style={{ flex: 1 }} />
         <button className="back-btn" onClick={onClose} title="Close tab">✕</button>
       </div>
-      {containers.length === 0 ? <div className="empty-state"><div className="text">No containers found.</div></div> : (
+      {loading ? <div className="state-message">Loading pod containers...</div> : error ? <div className="state-message error">{error}</div> : containers.length === 0 ? <div className="empty-state"><div className="text">No containers found.</div></div> : (
         <div className="table-container">
           <div className="table-header">
             <div className="cell" style={{ width: 36, flexShrink: 0 }}>#</div>
@@ -1340,16 +1373,17 @@ function DeploymentPods({ tab, onSelect, onOpen }: {
   );
 }
 
-function WorkloadDetail({ tab, onClose, onSelectPod, onOpenPodLogs, onSelectContainer, onOpenContainerLogs, onToggleLogWatch, onLogWatchInterval, onRefreshLogs, onDownloadLogs, onClearLogs, onToggleLogWrap }: {
+function WorkloadDetail({ tab, onClose, onSelectPod, onOpenPodLogs, onSelectContainer, onOpenContainerLogs, onToggleLogWatch, onLogWatchInterval, onRefreshLogs, onLoadPreviousLogs, onDownloadLogs, onClearLogs, onToggleLogWrap }: {
   tab: KubeWorkloadTab; onClose: () => void; onSelectPod: (i: number) => void; onOpenPodLogs: (i: number) => void;
   onSelectContainer: (i: number) => void; onOpenContainerLogs: (i: number) => void;
   onToggleLogWatch: (enabled: boolean) => void; onRefreshLogs: () => void;
+  onLoadPreviousLogs: () => void;
   onDownloadLogs: (mode: 'visible' | 'entire', logContent: string) => void;
   onClearLogs: () => void;
   onToggleLogWrap: (enabled: boolean) => void;
 }) {
-  if (tab.mode === 'pod-logs') return <PodLogsView tab={tab} onClose={onClose} onToggleWatch={onToggleLogWatch} onRefresh={onRefreshLogs} onDownload={onDownloadLogs} onClearLogs={onClearLogs} onToggleWrap={onToggleLogWrap} />;
-  if (tab.mode === 'pod-containers') return <PodContainersView name={tab.name} namespace={tab.namespace} containers={tab.containers ?? []} selectedContainer={tab.selectedContainer ?? 0} onClose={onClose} onSelect={onSelectContainer} onOpenLogs={onOpenContainerLogs} />;
+  if (tab.mode === 'pod-logs') return <PodLogsView tab={tab} onClose={onClose} onToggleWatch={onToggleLogWatch} onRefresh={onRefreshLogs} onLoadPrevious={onLoadPreviousLogs} onDownload={onDownloadLogs} onClearLogs={onClearLogs} onToggleWrap={onToggleLogWrap} />;
+  if (tab.mode === 'pod-containers') return <PodContainersView name={tab.name} namespace={tab.namespace} containers={tab.containers ?? []} selectedContainer={tab.selectedContainer ?? 0} loading={tab.loading} error={tab.error} onClose={onClose} onSelect={onSelectContainer} onOpenLogs={onOpenContainerLogs} />;
   const d = tab.detail;
 
   if (!tab.loading && !tab.error && d) {
@@ -1722,7 +1756,7 @@ export function K8sView({
   onOpenContextTab, onRefreshContexts, onSaveContextSetting, onTabNamespaceChange, onTabKindChange, onTabPodFilterToggle,
   onTabPodAgeFilterChange, onTabPodStatusFilterChange,
   onTabWatchToggle, onTabWatchInterval, onRefreshTab, onSilentRefreshTab, onDescribeResource, onDeleteResource, onCopyResource, onViewResource, onRestartDeployment,
-  onSelect, onToggleSelectionMode, onToggleResourceSelection, onSelectVisibleResources, onRequestBulkAction, onOpenWorkload, onOpenPod, onSelectContextContainer, onOpenContextContainerLogs, onClosePodDrilldown, onToggleLogWatch, onRefreshLogs, onDownloadLogs, onClearLogs, onToggleLogWrap, onSelectWorkloadPod, onOpenPodLogs, onSelectWorkloadContainer, onOpenContainerLogs, onCompareContext, onAddCompareContext, onRemoveCompareSide,
+  onSelect, onToggleSelectionMode, onToggleResourceSelection, onSelectVisibleResources, onRequestBulkAction, onOpenWorkload, onOpenPod, onSelectContextContainer, onOpenContextContainerLogs, onClosePodDrilldown, onToggleLogWatch, onRefreshLogs, onLoadPreviousLogs, onDownloadLogs, onClearLogs, onToggleLogWrap, onSelectWorkloadPod, onOpenPodLogs, onSelectWorkloadContainer, onOpenContainerLogs, onCompareContext, onAddCompareContext, onRemoveCompareSide,
   onActivateTab, onCloseTab, onRenameTab, onBack,
 }: K8sViewProps) {
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; ctx: string } | null>(null);
@@ -1923,6 +1957,7 @@ export function K8sView({
           onOpenContainerLogs={(i) => onOpenContainerLogs(activeWorkloadTab.id, i)}
           onToggleLogWatch={onToggleLogWatch}
           onRefreshLogs={onRefreshLogs}
+          onLoadPreviousLogs={onLoadPreviousLogs}
           onDownloadLogs={onDownloadLogs}
           onClearLogs={onClearLogs}
           onToggleLogWrap={onToggleLogWrap}
