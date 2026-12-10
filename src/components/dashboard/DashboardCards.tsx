@@ -21,7 +21,7 @@ export function PullRequestCard({ prs, onOpenPRs, onSelectPR, lastUpdated, onRef
   </section>;
 }
 
-export function KubernetesHealthCard({ contextNames, resources, issues, loading, error, lastUpdated, onRefresh, onOpenKubernetes, onSelectKube }: { contextNames: string[]; activity: KubeActivityEntry[]; resources: KubeActivityEntry[]; issues: KubeActivityEntry[]; loading: boolean; error: boolean; lastUpdated: string; onRefresh: () => void; onOpenKubernetes: () => void; onSelectKube: (entry: KubeActivityEntry) => void }) {
+export function KubernetesHealthCard({ contextNames, resources, issues, loading, error, unavailableContexts, lastUpdated, onRefresh, onOpenKubernetes, onSelectKube }: { contextNames: string[]; activity: KubeActivityEntry[]; resources: KubeActivityEntry[]; issues: KubeActivityEntry[]; unavailableContexts: string[]; loading: boolean; error: boolean; lastUpdated: string; onRefresh: () => void; onOpenKubernetes: () => void; onSelectKube: (entry: KubeActivityEntry) => void }) {
   const [tab, setTab] = useState<'health' | 'clusters'>('health');
   const [resourceTab, setResourceTab] = useState<'pods' | 'deployments' | 'namespaces'>('pods');
   const allContextNames = [...new Set([...contextNames, ...resources.map((entry) => entry.context), ...issues.map((issue) => issue.context)])];
@@ -102,6 +102,7 @@ export function KubernetesHealthCard({ contextNames, resources, issues, loading,
           <button type="button" role="tab" aria-selected={resourceTab === resource} className={`tab ${resourceTab === resource ? 'tab-active is-active' : ''}`} key={resource} onClick={() => setResourceTab(resource)}>{resource[0]!.toUpperCase() + resource.slice(1)}</button>
         )}
       </div>
+      {unavailableContexts.length > 0 && !error && <div className="dashboard-empty">Could not load health data for: {unavailableContexts.join(', ')}. Counts include only contexts that responded.</div>}
       {loading ? <div className="dashboard-empty">Checking {resourceTab} health…</div>
         : error ? <div className="dashboard-empty">Health data unavailable. Open Kubernetes to check context access.</div>
         : displayed.length === 0 ? <div className="dashboard-empty">No {resourceTab} data is available for the configured Kubernetes contexts.</div>
@@ -133,6 +134,7 @@ export function KubernetesHealthCard({ contextNames, resources, issues, loading,
           </div>}
         </>}
     </> : <div className="dashboard-cluster-counts">
+      {unavailableContexts.length > 0 && !error && <div className="dashboard-empty">Could not load health data for: {unavailableContexts.join(', ')}. Counts include only contexts that responded.</div>}
       {loading ? <div className="dashboard-empty">Checking cluster health…</div>
         : error ? <div className="dashboard-empty">Cluster counts unavailable. Open Kubernetes to check context access.</div>
         : resources.length === 0 ? <div className="dashboard-empty">No Kubernetes resource data is available for the configured contexts.</div>

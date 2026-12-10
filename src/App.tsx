@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import type { AppConfig, AppNotification, NotificationCategory, NotificationPreferences, NotificationDestination, RepoState, View, CommitDetail, PR, PRDetail, JiraIssue, ConfigField, ThemeMode, Workspace, Provider, KubeContext, KubeContextSettings, KubeDeploymentSummary, KubeDeploymentDetail, KubeContextTab, KubeWorkloadTab, KubeCompareTab, KubeResourceKind, DeploymentMappingTab, BranchPair } from '../core/types.js';
+import type { AppConfig, AppNotification, NotificationCategory, NotificationPreferences, NotificationDestination, RepoState, View, CommitDetail, CacheFile, PR, PRDetail, JiraIssue, JiraPRSearch, ConfigField, ThemeMode, Workspace, Provider, KubeContext, KubeContextSettings, KubeDeploymentSummary, KubeDeploymentDetail, KubeContextTab, KubeWorkloadTab, KubeCompareTab, KubeResourceKind, DeploymentMappingTab, BranchPair } from '../core/types.js';
 import type { KubeActivityEntry } from './components/dashboard/types.js';
 import { summarizeKubePods } from '../core/k8s-compare.js';
 import { nextBranchPair, workspaceNeedsInitialSync } from '../core/workspace-cache.js';
@@ -48,6 +48,81 @@ const SEARCH_DETAIL_DELAY_MS: Record<Provider, number> = {
 
 function wait(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+const PR_REFRESH_REQUEST_GAP_MS: Record<Provider, number> = { github: 1000, gitlab: 300, bitbucket: 500 };
+
+function createPRRequestPacer() {
+  let nextRequestAt = 0;
+  return async (provider: Provider) => {
+    const waitMs = Math.max(0, nextRequestAt - Date.now());
+    if (waitMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+    nextRequestAt = Date.now() + PR_REFRESH_REQUEST_GAP_MS[provider];
+  };
+}
+
+async function fetchAllOpenPRPages(
+  owner: string,
+  repo: string,
+  provider: Provider,
+  token: string,
+  repoName: string,
+  waitForRequest: (provider: Provider) => Promise<void>,
+  shouldContinue: () => boolean,
+): Promise<{ prs: PR[]; lastPage: number }> {
+  const results: PR[] = [];
+  const seenNumbers = new Set<number>();
+  let page = 1;
+  let hasMore = true;
+  while (hasMore) {
+    if (!shouldContinue()) throw new Error('Pull request refresh was superseded.');
+    await waitForRequest(provider);
+    if (!shouldContinue()) throw new Error('Pull request refresh was superseded.');
+    const result = await window.api.fetchPRs(owner, repo, provider, token, repoName, 'open', page, PR_PAGE_SIZE);
+    if (!shouldContinue()) throw new Error('Pull request refresh was superseded.');
+    for (const pr of result.prs) {
+      if (seenNumbers.has(pr.number)) continue;
+      seenNumbers.add(pr.number);
+      results.push(pr);
+    }
+    page = result.page;
+    hasMore = result.hasMore;
+    if (hasMore) page += 1;
+  }
+  results.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  return { prs: results, lastPage: page };
+}
+
+function isPRRateLimitError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes('429') || /rate limit|secondary rate|abuse detection/i.test(message);
+}
+
+function sortPRs(prs: PR[]): PR[] {
+  return [...prs].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+}
+
+const KUBE_LOG_INITIAL_LINES = 500;
+const KUBE_LOG_PAGE_LINES = 500;
+const KUBE_LOG_MAX_SCREEN_LINES = 5000;
+
+function trimKubeLogTail(logs: string): string {
+  const lines = logs.split('\n');
+  return lines.length > KUBE_LOG_MAX_SCREEN_LINES
+    ? lines.slice(-KUBE_LOG_MAX_SCREEN_LINES).join('\n')
+    : logs;
+}
+
+function getKubeLogLines(logs: string): string[] {
+  return logs.split('\n').filter((line, index, all) => !(index === all.length - 1 && line === ''));
+}
+
+function prepareInitialKubeLogWindow(logs: string): { logs: string; hasMore: boolean } {
+  const lines = getKubeLogLines(logs);
+  return {
+    logs: lines.slice(-KUBE_LOG_INITIAL_LINES).join('\n'),
+    hasMore: lines.length > KUBE_LOG_INITIAL_LINES,
+  };
 }
 
 function mergeKubeLogSnapshot(previous: string, next: string): string {
@@ -154,6 +229,8 @@ export function App() {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
   const workspaceGenerationRef = useRef(0);
+  const prRefreshRunRef = useRef(0);
+  const cancelPRSearchRef = useRef(false);
   const workspaceReadyRef = useRef(false);
   const syncRunRef = useRef<number | null>(null);
   const [pendingInitialSync, setPendingInitialSync] = useState<number | null>(null);
@@ -245,6 +322,8 @@ export function App() {
   const [prDetailLoading, setPRDetailLoading] = useState(false);
   const [prDetailError, setPRDetailError] = useState('');
   const [prSearchState, setPRSearchState] = useState<PRSearchViewState>({ query: '', result: null, selectedPR: 0, selectedPRs: new Set() });
+  const [jiraPRSearches, setJiraPRSearches] = useState<JiraPRSearch[]>([]);
+  const [selectedSearchedKey, setSelectedSearchedKey] = useState('');
   const [autoPRSearchQuery, setAutoPRSearchQuery] = useState('');
   const [repoPRTabs, setRepoPRTabs] = useState<RepoPRInspectorTab[]>([]);
   const [activeRepoPRTab, setActiveRepoPRTab] = useState('');
@@ -287,6 +366,11 @@ export function App() {
   const [kubeBulkConfirm, setKubeBulkConfirm] = useState<KubeBulkConfirmAction | null>(null);
   const [kubeDescription, setKubeDescription] = useState<{ title: string; json: string; query: string; error?: string } | null>(null);
   const kubeResourceRequestRef = useRef<Record<string, number>>({});
+  const kubePodDrilldownRequestRef = useRef<Record<string, number>>({});
+  const kubeWorkloadRequestRef = useRef<Record<string, number>>({});
+  const kubeCompareRequestRef = useRef(0);
+  const refreshKubeContextTabRef = useRef<(tabId: string) => void>(() => {});
+  const activateKubeTabRef = useRef<(tabId: string) => void>(() => {});
   const kubeResourceInFlightRef = useRef(new Set<string>());
   const kubeLogSnapshotsRef = useRef<Record<string, string>>({});
   const kubeClearedLogsRef = useRef(new Set<string>());
@@ -303,9 +387,12 @@ export function App() {
     const incoming = kubeClearedLogsRef.current.has(streamId)
       ? getKubeLogDelta(previousSnapshot, chunk)
       : chunk;
-    kubeLogSnapshotsRef.current[streamId] = mergeKubeLogSnapshot(previousSnapshot, chunk);
+    const expanded = kubeWorkloadTabsRef.current.find((tab) => tab.id === streamId)?.logsExpanded;
+    kubeLogSnapshotsRef.current[streamId] = expanded
+      ? `${previousSnapshot}${chunk}`
+      : trimKubeLogTail(`${previousSnapshot}${chunk}`);
     setKubeWorkloadTabs((prev) => prev.map((t) => t.id === streamId && t.mode === 'pod-logs'
-      ? { ...t, logs: mergeKubeLogSnapshot(t.logs ?? '', incoming), streamStatus: 'connected', error: '' }
+      ? { ...t, logs: t.logsExpanded ? `${t.logs ?? ''}${incoming}` : trimKubeLogTail(`${t.logs ?? ''}${incoming}`), streamStatus: 'connected', error: '' }
       : t));
     });
   }, []);
@@ -448,7 +535,11 @@ export function App() {
 
         if (config.workspace) {
           const paths = await window.api.findRepos(config.workspace);
-          const cache = await window.api.loadCache(config.workspace, config.base, config.release);
+          const repositories = paths.map((path) => ({ path, name: path.split(/[\\/]/).pop() ?? path }));
+          const [cache, cachedOpenPRs] = await Promise.all([
+            window.api.loadCache(config.workspace, config.base, config.release),
+            window.api.loadOpenPRCache(config.workspace, repositories),
+          ]);
           if (generation !== workspaceGenerationRef.current) return;
           setRepoPaths(paths);
           let initialRepos: RepoState[];
@@ -471,7 +562,7 @@ export function App() {
             }));
           }
 
-          if (cache && cache.base === config.base && cache.release === config.release && cache.prs) setPRs(cache.prs);
+          setPRs(sortPRs(cachedOpenPRs));
           setRepos(initialRepos);
           setLastSync(lastSyncTime);
           workspaceReadyRef.current = true;
@@ -541,7 +632,15 @@ export function App() {
       const config = await window.api.activateWorkspace(ws.id);
       if (generation !== workspaceGenerationRef.current) return;
       const paths = config.workspace ? await window.api.findRepos(config.workspace) : [];
-      const cache = config.workspace ? await window.api.loadCache(config.workspace, config.base, config.release) : null;
+      const repositoryRefs = paths.map((path) => ({ path, name: path.split(/[\\/]/).pop() ?? path }));
+      let cache: CacheFile | null = null;
+      let cachedOpenPRs: PR[] = [];
+      if (config.workspace) {
+        [cache, cachedOpenPRs] = await Promise.all([
+          window.api.loadCache(config.workspace, config.base, config.release),
+          window.api.loadOpenPRCache(config.workspace, repositoryRefs),
+        ]);
+      }
       if (generation !== workspaceGenerationRef.current) return;
       const matchesCache = !!cache && cache.base === config.base && cache.release === config.release;
       const newRepos: RepoState[] = paths.map((path: string) => {
@@ -554,7 +653,7 @@ export function App() {
       setWorkspacePath(config.workspace);
       setRepoPaths(paths);
       setRepos(newRepos);
-      setPRs(matchesCache ? cache.prs ?? [] : []);
+      setPRs(sortPRs(cachedOpenPRs));
       setLastPRSync('');
       setPRLoading(false);
       setPRError('');
@@ -936,14 +1035,22 @@ export function App() {
     if (!cfg) return;
     const requestedAt = new Date().toISOString();
     const generation = workspaceGenerationRef.current;
+    const runId = ++prRefreshRunRef.current;
     const filter = filterOverride ?? prFilter;
+    const repo = reposRef.current.find((item) => item.path === repoPath);
+    const repoName = repo?.name ?? repoPath.split(/[\\/]/).pop() ?? repoPath;
     setPRLoading(true);
     setPRError('');
     try {
+      if (filter === 'open' && cfg.workspace) {
+        const repositoryRefs = reposRef.current.map((item) => ({ path: item.path, name: item.name }));
+        const cachedPRs = await window.api.loadOpenPRCache(cfg.workspace, repositoryRefs);
+        if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
+        setPRs(sortPRs(cachedPRs.filter((pr) => pr.repoName === repoName)));
+      }
       // Validate config before API calls
       if (!cfg.token || cfg.token.trim() === '') {
         setPRError('API token not configured. Press e to open settings and add your token.');
-        setPRLoading(false);
         await createAppNotification('prs', 'PR refresh failed', 'Add an API token in Settings before refreshing pull requests.', { view: 'prs' }, requestedAt);
         return;
       }
@@ -962,22 +1069,32 @@ export function App() {
       }
       if (!provider) {
         setPRError('Could not determine provider (github/gitlab/bitbucket). Set it in settings (press e).');
-        setPRLoading(false);
         await createAppNotification('prs', 'PR refresh failed', 'Could not determine the Git provider. Check Settings.', { view: 'prs' }, requestedAt);
         return;
       }
-      const result = await window.api.fetchPRs(remoteInfo.owner, remoteInfo.repo, provider, cfg.token, undefined, filter, 1, PR_PAGE_SIZE);
-      if (generation !== workspaceGenerationRef.current) return;
-      result.prs.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-      setPRPagination({ [repoPath]: { page: result.page, hasMore: result.hasMore } });
-      setPRs(result.prs);
+      const waitForRequest = createPRRequestPacer();
+      if (filter === 'open') {
+        const result = await fetchAllOpenPRPages(remoteInfo.owner, remoteInfo.repo, provider, cfg.token, repoName, waitForRequest, () => generation === workspaceGenerationRef.current && runId === prRefreshRunRef.current);
+        if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
+        if (cfg.workspace) await window.api.replaceOpenPRCacheForRepo(cfg.workspace, repoPath, result.prs);
+        if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
+        setPRPagination({ [repoPath]: { page: result.lastPage, hasMore: false } });
+        setPRs(result.prs);
+      } else {
+        await waitForRequest(provider);
+        if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
+        const result = await window.api.fetchPRs(remoteInfo.owner, remoteInfo.repo, provider, cfg.token, repoName, filter, 1, PR_PAGE_SIZE);
+        if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
+        setPRPagination({ [repoPath]: { page: result.page, hasMore: result.hasMore } });
+        setPRs(sortPRs(result.prs));
+      }
     } catch (err) {
-      if (generation !== workspaceGenerationRef.current) return;
+      if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
       const raw = err instanceof Error ? err.message : String(err);
-      if (raw.includes('401')) {
+      if (isPRRateLimitError(err)) {
+        setPRError('API rate limit reached. Cached pull requests were kept; try refreshing again later.');
+      } else if (raw.includes('401')) {
         setPRError('Authentication failed. Your API token may be invalid or expired. Press e to update it.');
-      } else if (raw.toLowerCase().includes('rate limit') || raw.includes('429')) {
-        setPRError('GitHub API rate limit exceeded. Wait for the limit to reset before retrying.');
       } else if (raw.includes('403')) {
         setPRError('Access forbidden. Your token may lack permissions for this repository.');
       } else if (raw.includes('404')) {
@@ -986,8 +1103,12 @@ export function App() {
         setPRError(`${raw}`);
       }
       await createAppNotification('prs', 'PR refresh failed', `${repoPath.split(/[\\/]/).pop()}: ${raw}`, { view: 'prs' }, requestedAt);
+    } finally {
+      if (generation === workspaceGenerationRef.current && runId === prRefreshRunRef.current) {
+        setPRLoading(false);
+        setLastPRSync(new Date().toISOString());
+      }
     }
-    setPRLoading(false);
   }, [cfg, prFilter, createAppNotification]);
 
   const fetchRepoPRInspector = useCallback(async (repoPath: string, filter: 'open' | 'closed' | 'all', page = 1) => {
@@ -1033,23 +1154,35 @@ export function App() {
   const fetchAllPRs = useCallback(async (filterOverride?: 'open' | 'closed' | 'all', reposOverride?: RepoState[]) => {
     const requestedAt = new Date().toISOString();
     const generation = workspaceGenerationRef.current;
+    const runId = ++prRefreshRunRef.current;
     const currentCfg = cfgRef.current;
     const currentRepos = reposOverride ?? reposRef.current;
     if (!currentCfg || currentRepos.length === 0) return;
     const filter = filterOverride ?? prFilter;
     setPRLoading(true);
     setPRError('');
-    setPRs([]);
     setPRPagination({});
     const errors: string[] = [];
-    let completed = 0;
-    let loadedCount = 0;
-
-    const fetchOne = async (repo: RepoState, index: number) => {
+    let currentPRs: PR[] = [];
+    if (filter === 'open') {
       try {
-        // Stagger repository requests so a large workspace does not burst
-        // all provider calls at once.
-        if (index > 0) await new Promise<void>((resolve) => setTimeout(resolve, Math.min(index * 100, 1500)));
+        const repositoryRefs = currentRepos.map((repo) => ({ path: repo.path, name: repo.name }));
+        currentPRs = sortPRs(await window.api.loadOpenPRCache(currentCfg.workspace, repositoryRefs));
+        if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
+        setPRs(currentPRs);
+      } catch (err) {
+        errors.push(`Could not load cached pull requests: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else {
+      setPRs([]);
+    }
+
+    const waitForRequest = createPRRequestPacer();
+    if (!currentCfg.token.trim()) {
+      errors.push('API token not configured. Press e to open settings and add your token.');
+    } else for (const repo of currentRepos) {
+      if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
+      try {
         const remoteInfo = await window.api.getRemoteOwnerRepo(repo.path);
         if (!remoteInfo) throw new Error('Could not detect the remote repository URL.');
         let provider = currentCfg.provider;
@@ -1058,50 +1191,48 @@ export function App() {
           provider = await window.api.detectProvider(remoteUrl);
         }
         if (!provider) throw new Error('Could not determine the Git provider.');
-        const result = await window.api.fetchPRs(remoteInfo.owner, remoteInfo.repo, provider, currentCfg.token, repo.name, filter, 1, PR_PAGE_SIZE);
-        if (generation !== workspaceGenerationRef.current) return;
-        setPRPagination((prev) => ({ ...prev, [repo.path]: { page: result.page, hasMore: result.hasMore } }));
-        if (result.prs.length > 0) {
-          loadedCount++;
-          setPRs((prev) => {
-            const merged = [...prev, ...result.prs];
-            merged.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-            return merged;
-          });
+
+        if (filter === 'open') {
+          const result = await fetchAllOpenPRPages(remoteInfo.owner, remoteInfo.repo, provider, currentCfg.token, repo.name, waitForRequest, () => generation === workspaceGenerationRef.current && runId === prRefreshRunRef.current);
+          if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
+          await window.api.replaceOpenPRCacheForRepo(currentCfg.workspace, repo.path, result.prs);
+          if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
+          currentPRs = sortPRs([...currentPRs.filter((pr) => pr.repoName !== repo.name), ...result.prs]);
+          setPRs(currentPRs);
+          setPRPagination((previous) => ({ ...previous, [repo.path]: { page: result.lastPage, hasMore: false } }));
+        } else {
+          await waitForRequest(provider);
+          if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
+          const result = await window.api.fetchPRs(remoteInfo.owner, remoteInfo.repo, provider, currentCfg.token, repo.name, filter, 1, PR_PAGE_SIZE);
+          if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
+          const existingKeys = new Set(currentPRs.map((pr) => `${pr.repoName}-${pr.number}`));
+          currentPRs = sortPRs([...currentPRs, ...result.prs.filter((pr) => !existingKeys.has(`${pr.repoName}-${pr.number}`))]);
+          setPRs(currentPRs);
+          setPRPagination((previous) => ({ ...previous, [repo.path]: { page: result.page, hasMore: result.hasMore } }));
         }
       } catch (err) {
+        if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
         const raw = err instanceof Error ? err.message : String(err);
-        // Map common API errors to user-friendly messages
-        let friendly = `${repo.name}: `;
-        if (raw.includes('401')) {
-          friendly += 'Authentication failed. Your token may be invalid or expired.';
-        } else if (raw.toLowerCase().includes('rate limit') || raw.includes('429')) {
-          friendly += 'GitHub API rate limit exceeded. Wait for the limit to reset before retrying.';
-        } else if (raw.includes('403')) {
-          friendly += 'Access forbidden. Your token may lack permissions for this repository.';
-        } else if (raw.includes('404')) {
-          friendly += 'Repository or pull requests not found. Check the remote URL and repository name.';
-        } else {
-          friendly += raw;
-        }
-        errors.push(friendly);
+        const reason = isPRRateLimitError(err)
+          ? 'API rate limit reached; cached pull requests were kept.'
+          : raw.includes('401')
+            ? 'Authentication failed. Your token may be invalid or expired.'
+            : raw.includes('403')
+              ? 'Access forbidden. Your token may lack permissions for this repository.'
+              : raw.includes('404')
+                ? 'Repository or pull requests not found. Check the remote URL and repository name.'
+                : raw;
+        errors.push(`${repo.name}: ${reason}`);
+        if (isPRRateLimitError(err)) break;
       }
-    };
-
-    const promises = currentRepos.map((repo, index) =>
-      fetchOne(repo, index).finally(() => {
-        completed++;
-      })
-    );
-
-    await Promise.allSettled(promises);
-    if (generation !== workspaceGenerationRef.current) return;
-
-    // Only show error if NO PRs loaded at all — partial results keep PR list visible
-    if (errors.length > 0 && loadedCount === 0) {
-      setPRError(errors.length === 1 ? errors[0]! : `Failed for ${errors.length} repo(s). Check your token and network.`);
     }
-    if (errors.length > 0) await createAppNotification('prs', 'PR refresh failed', `${errors.length} ${errors.length === 1 ? 'repository' : 'repositories'} could not be refreshed.`, { view: 'prs' }, requestedAt);
+
+    if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
+    if (errors.length > 0) {
+      setPRError(errors.length === 1 ? errors[0]! : `${errors.length} repositories could not be refreshed. Cached PRs were kept for those repositories. ${errors[0]}`);
+      await createAppNotification('prs', 'PR refresh failed', `${errors.length} ${errors.length === 1 ? 'repository' : 'repositories'} could not be refreshed.`, { view: 'prs' }, requestedAt);
+    }
+    if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
     setPRLoading(false);
     setLastPRSync(new Date().toISOString());
   }, [cfg, repos, prFilter, createAppNotification]);
@@ -1109,6 +1240,8 @@ export function App() {
   const loadMorePRs = useCallback(async () => {
     const currentCfg = cfgRef.current;
     const currentRepos = reposRef.current;
+    const generation = workspaceGenerationRef.current;
+    const runId = ++prRefreshRunRef.current;
     const targets = prAllReposRef.current
       ? currentRepos.filter((repo) => prPagination[repo.path]?.hasMore)
       : (currentRepos[selectedRepo] && prPagination[currentRepos[selectedRepo].path]?.hasMore
@@ -1117,17 +1250,23 @@ export function App() {
     if (!currentCfg || targets.length === 0) return;
     setPRLoading(true);
     setPRError('');
+    const waitForRequest = createPRRequestPacer();
     try {
-      await Promise.all(targets.map(async (repo) => {
+      for (const repo of targets) {
+        if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
         const currentPage = prPagination[repo.path]?.page ?? 0;
         const remoteInfo = await window.api.getRemoteOwnerRepo(repo.path);
-        if (!remoteInfo) return;
+        if (!remoteInfo) continue;
         let provider = currentCfg.provider;
         if (!provider) {
           const remoteUrl = await window.api.getRemoteUrl(repo.path);
           provider = await window.api.detectProvider(remoteUrl);
         }
+        if (!provider) continue;
+        await waitForRequest(provider);
+        if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
         const result = await window.api.fetchPRs(remoteInfo.owner, remoteInfo.repo, provider, currentCfg.token, repo.name, prFilter, currentPage + 1, PR_PAGE_SIZE);
+        if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
         setPRPagination((prev) => ({ ...prev, [repo.path]: { page: result.page, hasMore: result.hasMore } }));
         setPRs((prev) => {
           const existing = new Set(prev.map((pr) => `${pr.repoName}-${pr.number}`));
@@ -1135,17 +1274,21 @@ export function App() {
           merged.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
           return merged;
         });
-      }));
+      }
     } catch (err) {
+      if (generation !== workspaceGenerationRef.current || runId !== prRefreshRunRef.current) return;
       setPRError(err instanceof Error ? err.message : String(err));
     } finally {
-      setPRLoading(false);
-      setLastPRSync(new Date().toISOString());
+      if (generation === workspaceGenerationRef.current && runId === prRefreshRunRef.current) {
+        setPRLoading(false);
+        setLastPRSync(new Date().toISOString());
+      }
     }
   }, [prFilter, prPagination, selectedRepo]);
 
   // Find a PR by Jira key across every repository, then open the normal review view.
   const searchPRByJiraKey = useCallback(async (query: string, onUpdate: (result: PRSearchResult) => void) => {
+    cancelPRSearchRef.current = false;
     const currentCfg = cfgRef.current;
     const currentRepos = reposRef.current;
     const keyMatch = query.toUpperCase().match(/\b[A-Z][A-Z0-9]+-\d+\b/);
@@ -1165,12 +1308,14 @@ export function App() {
         { url: currentCfg.jiraUrl, email: currentCfg.jiraEmail, apiToken: currentCfg.jiraApiToken },
         issueKey,
       );
+      if (cancelPRSearchRef.current) return;
       const queryLower = issueKey.toLowerCase();
       onUpdate({ jira, prs: [], phase: 'prs', searchedRepos: 0, totalRepos: currentRepos.length });
       let searchedRepos = 0;
       let discoveredPRs: PR[] = [];
       const repoResults: PromiseSettledResult<PR[]>[] = [];
       for (const [index, repo] of currentRepos.entries()) {
+        if (cancelPRSearchRef.current) break;
         onUpdate({
           jira,
           prs: discoveredPRs.filter((pr) => `${pr.title} ${pr.sourceBranch} ${pr.repoName}`.toLowerCase().includes(queryLower)),
@@ -1182,16 +1327,19 @@ export function App() {
         let repoProvider: Provider = currentCfg.provider || 'github';
         try {
           const remoteInfo = await window.api.getRemoteOwnerRepo(repo.path);
+          if (cancelPRSearchRef.current) break;
           if (!remoteInfo) {
             repoResults.push({ status: 'fulfilled', value: [] });
           } else {
             let provider = currentCfg.provider;
             if (!provider) {
               const remoteUrl = await window.api.getRemoteUrl(repo.path);
+              if (cancelPRSearchRef.current) break;
               provider = await window.api.detectProvider(remoteUrl);
             }
             repoProvider = provider;
             const result = await window.api.fetchPRs(remoteInfo.owner, remoteInfo.repo, provider, currentCfg.token, repo.name, 'all-search', 1, 100);
+            if (cancelPRSearchRef.current) break;
             repoResults.push({ status: 'fulfilled', value: result.prs });
             discoveredPRs = [...discoveredPRs, ...result.prs];
           }
@@ -1220,6 +1368,7 @@ export function App() {
       const detailCandidates = allPRs.filter((pr) => `${pr.title} ${pr.sourceBranch} ${pr.repoName}`.toLowerCase().includes(queryLower));
       const detailedResults: PromiseSettledResult<{ pr: PR; detail: PRDetail | null }>[] = [];
       for (const [index, pr] of detailCandidates.entries()) {
+        if (cancelPRSearchRef.current) break;
         const repo = currentRepos.find((item) => item.name === pr.repoName);
         let detailProvider: Provider = currentCfg.provider || 'github';
         try {
@@ -1228,6 +1377,7 @@ export function App() {
             continue;
           }
           const remoteInfo = await window.api.getRemoteOwnerRepo(repo.path);
+          if (cancelPRSearchRef.current) break;
           if (!remoteInfo) {
             detailedResults.push({ status: 'fulfilled', value: { pr, detail: null } });
             continue;
@@ -1235,10 +1385,12 @@ export function App() {
           let provider = currentCfg.provider;
           if (!provider) {
             const remoteUrl = await window.api.getRemoteUrl(repo.path);
+            if (cancelPRSearchRef.current) break;
             provider = await window.api.detectProvider(remoteUrl);
           }
           detailProvider = provider;
           const detail = await window.api.fetchPRDetail(remoteInfo.owner, pr.repoName, pr.number, provider, currentCfg.token);
+          if (cancelPRSearchRef.current) break;
           detailedResults.push({ status: 'fulfilled', value: { pr, detail } });
         } catch {
           // Keep list metadata usable when a historical detail request is
@@ -1247,6 +1399,7 @@ export function App() {
         }
         if (index < allPRs.length - 1) await wait(SEARCH_DETAIL_DELAY_MS[detailProvider]);
       }
+      if (cancelPRSearchRef.current) return;
       const matches = detailedResults
         .filter((result): result is PromiseFulfilledResult<{ pr: PR; detail: PRDetail | null }> => result.status === 'fulfilled')
         .map((result) => result.value)
@@ -1255,12 +1408,42 @@ export function App() {
         onUpdate({ jira, prs: [], phase: 'ready' });
         return;
       }
-      const enrichedPRs = matches.map(({ pr, detail }) => ({ ...pr, mergedAt: detail?.mergedAt, mergedBy: detail?.mergedBy }));
+      const enrichedPRs = matches.map(({ pr, detail }) => ({ ...pr, mergedAt: detail?.mergedAt, mergedBy: detail?.mergedBy, additions: detail?.additions, deletions: detail?.deletions, changedFiles: detail?.changedFiles }));
       onUpdate({ jira, prs: enrichedPRs, phase: 'ready' });
     } catch (err) {
       throw err instanceof Error ? err : new Error(String(err));
     }
   }, []);
+
+  const refreshJiraPRSearches = useCallback(async () => {
+    const workspace = cfgRef.current?.workspace;
+    if (workspace) setJiraPRSearches(await window.api.listJiraPRSearches(workspace));
+  }, []);
+  useEffect(() => {
+    void refreshJiraPRSearches();
+    const timer = window.setInterval(() => { void refreshJiraPRSearches(); }, 1500);
+    return () => window.clearInterval(timer);
+  }, [cfg?.workspace, refreshJiraPRSearches]);
+
+  const startBackgroundJiraSearch = useCallback(async (query: string, retry = false) => {
+    cancelPRSearchRef.current = true;
+    const currentCfg = cfgRef.current;
+    const issueKey = query.toUpperCase().match(/\b[A-Z][A-Z0-9]+-\d+\b/)?.[0];
+    if (!issueKey) throw new Error('Enter a Jira ticket key such as NUVEI-123.');
+    if (!currentCfg?.token || !currentCfg.jiraUrl || !currentCfg.jiraEmail || !currentCfg.jiraApiToken) throw new Error('Configure Git and Jira API credentials in Settings first.');
+    if (reposRef.current.length === 0) throw new Error('No repositories are loaded in this workspace.');
+    const response = await window.api.startJiraPRSearch({
+      workspace: currentCfg.workspace, key: issueKey,
+      repos: reposRef.current.map(({ path, name }) => ({ path, name })),
+      provider: currentCfg.provider, token: currentCfg.token,
+      jiraConfig: { url: currentCfg.jiraUrl, email: currentCfg.jiraEmail, apiToken: currentCfg.jiraApiToken }, retry,
+    });
+    if (!response.started) throw new Error('A search for this ticket is already running.');
+    setSelectedSearchedKey('');
+    setPRSearchState((previous) => ({ ...previous, result: null }));
+    showStatus(`Background search started for ${issueKey}.`);
+    void refreshJiraPRSearches();
+  }, [refreshJiraPRSearches, showStatus]);
 
   const openSearchPRReview = useCallback(async (selectedPRs: PR[], jira: JiraIssue) => {
     const pr = selectedPRs[0];
@@ -1297,14 +1480,24 @@ export function App() {
   const createKubeContextTab = useCallback(async (ctxName: string, activate: boolean, target?: { namespace: string; kind: KubeResourceKind; resourceName?: string }) => {
     const existing = kubeContextTabsRef.current.find((t) => t.id === ctxName);
     if (existing) {
-      if (activate) setKubeActiveTab(ctxName);
+      if (activate) {
+        setKubeActiveTab(ctxName);
+        if (!target) refreshKubeContextTabRef.current(ctxName);
+      }
       if (target) {
-        setKubeContextTabs((prev) => prev.map((t) => t.id === ctxName ? { ...t, namespace: target.namespace, kind: target.kind, loading: true } : t));
+        const requestId = beginKubeResourceRequest(ctxName);
+        setKubeContextTabs((prev) => prev.map((t) => t.id === ctxName ? {
+          ...t, namespace: target.namespace, kind: target.kind, selected: 0, selectedResourceKeys: [], loading: true,
+          refreshing: false, error: '', podDrilldown: undefined,
+          resources: { ...t.resources, kind: target.kind, columns: [], items: [] },
+        } : t));
         try {
           const resources = await window.api.k8sResources(ctxName, target.namespace, target.kind);
-          setKubeContextTabs((prev) => prev.map((t) => t.id === ctxName ? { ...t, resources, selected: Math.max(0, resources.items.findIndex((item) => item.name === target.resourceName)), loading: false } : t));
+          if (!isCurrentKubeResourceRequest(ctxName, requestId)) return;
+          setKubeContextTabs((prev) => prev.map((t) => t.id === ctxName ? { ...t, resources, selected: Math.max(0, resources.items.findIndex((item) => item.name === target.resourceName)), loading: false, error: '' } : t));
         } catch (error) {
-          setKubeContextTabs((prev) => prev.map((t) => t.id === ctxName ? { ...t, loading: false, error: error instanceof Error ? error.message : String(error) } : t));
+          if (!isCurrentKubeResourceRequest(ctxName, requestId)) return;
+          setKubeContextTabs((prev) => prev.map((t) => t.id === ctxName ? { ...t, loading: false, refreshing: false, error: error instanceof Error ? error.message : String(error) } : t));
         }
       }
       return;
@@ -1317,11 +1510,13 @@ export function App() {
       podFilters: ['ReplicaSet'], podAgeFilter: 'all', watch: false, watchInterval: 2,
       selected: 0, selectionMode: false, selectedResourceKeys: [], loading: true, error: '',
     };
+    const requestId = beginKubeResourceRequest(ctxName);
     setKubeContextTabs((prev) => [...prev, tab]);
     if (activate) setKubeActiveTab(ctxName);
     try {
       if (target) {
         const resources = await window.api.k8sResources(ctxName, defaultNs, target.kind);
+        if (!isCurrentKubeResourceRequest(ctxName, requestId)) return;
         setKubeContextTabs((prev) => prev.map((t) => t.id === ctxName ? { ...t, resources, selected: Math.max(0, resources.items.findIndex((item) => item.name === target.resourceName)) , loading: false } : t));
         return;
       }
@@ -1330,11 +1525,13 @@ export function App() {
         window.api.k8sNamespaces(ctxName).catch(() => []),
         window.api.k8sResources(ctxName, defaultNs, 'pods'),
       ]);
+      if (!isCurrentKubeResourceRequest(ctxName, requestId)) return;
       setKubeContextTabs((prev) => prev.map((t) => t.id === ctxName ? { ...t, namespaces: nsList, resources: res, podStatus: summarizeKubePods(res.items), loading: false } : t));
     } catch (err) {
+      if (!isCurrentKubeResourceRequest(ctxName, requestId)) return;
       setKubeContextTabs((prev) => prev.map((t) => t.id === ctxName ? { ...t, loading: false, error: err instanceof Error ? err.message : String(err) } : t));
     }
-  }, []);
+  }, [beginKubeResourceRequest, isCurrentKubeResourceRequest]);
 
   const openNotification = useCallback(async (notification: AppNotification) => {
     const destination = notification.destination;
@@ -1347,10 +1544,13 @@ export function App() {
       return;
     }
     if (destination.view === 'prs') {
-      setPRFilter('open');
-      setPrAllRepos(true);
+      if (destination.searchedKey) setSelectedSearchedKey(destination.searchedKey);
+      else {
+        setPRFilter('open');
+        setPrAllRepos(true);
+      }
       setView('prs');
-      void fetchAllPRsRef.current('open');
+      if (!destination.searchedKey) void fetchAllPRsRef.current('open');
       return;
     }
     if (destination.view === 'mapping') {
@@ -1432,6 +1632,7 @@ export function App() {
       const remainingContextTabs = kubeContextTabsRef.current.filter((tab) => tab.context !== contextName);
       const removedWorkloads = kubeWorkloadTabsRef.current.filter((tab) => tab.context === contextName);
       const remainingWorkloads = kubeWorkloadTabsRef.current.filter((tab) => tab.context !== contextName);
+      kubeCompareRequestRef.current += 1;
       for (const tab of removedWorkloads) if (tab.mode === 'pod-logs') void window.api.k8sPodLogStreamStop(tab.id);
       setKubeContextTabs(remainingContextTabs);
       setKubeWorkloadTabs(remainingWorkloads);
@@ -1442,9 +1643,9 @@ export function App() {
       });
       const fallback = remainingContextTabs[0]?.id ?? remainingWorkloads[0]?.id ?? '';
       if (kubeActiveTabRef.current === 'compare') {
-        if ((kubeCompareTabRef.current?.sides.filter((side) => side.context !== contextName).length ?? 0) < 2) setKubeActiveTab(fallback);
+        if ((kubeCompareTabRef.current?.sides.filter((side) => side.context !== contextName).length ?? 0) < 2) activateKubeTabRef.current(fallback);
       } else if (kubeContextTabsRef.current.some((tab) => tab.id === kubeActiveTabRef.current && tab.context === contextName)
-        || removedWorkloads.some((tab) => tab.id === kubeActiveTabRef.current)) setKubeActiveTab(fallback);
+        || removedWorkloads.some((tab) => tab.id === kubeActiveTabRef.current)) activateKubeTabRef.current(fallback);
       const enabledCount = kubeContextsRef.current.filter((context) => context.name !== contextName && next[context.name]?.enabled !== false).length;
       setKubeError(enabledCount ? '' : 'All Kubernetes contexts are disabled in DeltaDot. Enable one from the context menu.');
     } else {
@@ -1458,69 +1659,95 @@ export function App() {
     window.api.saveKubeContext(ctxName);
   }, []);
 
-  // Change the namespace of a context tab and reload its current resource list.
-  const handleKubeTabNamespaceChange = useCallback(async (tabId: string, ns: string) => {
-    const priorTab = kubeContextTabsRef.current.find((t) => t.id === tabId);
-    const kind = priorTab?.kind ?? 'deployments';
-    const namespaceChanged = priorTab?.namespace !== ns;
-    const hasRows = (priorTab?.resources.items.length ?? 0) > 0;
+  const loadKubeContextTab = useCallback(async (tabId: string, changes: { namespace?: string; kind?: string; selectedResourceName?: string } = {}) => {
+    const current = kubeContextTabsRef.current.find((tab) => tab.id === tabId);
+    if (!current) return;
+    const namespace = changes.namespace ?? current.namespace;
+    const kind = changes.kind ?? current.kind;
+    const priorDrilldown = current.podDrilldown;
+    const preserveDrilldown = Boolean(priorDrilldown && kind === 'pods' && namespace === current.namespace);
+    const drilldownRequestId = (kubePodDrilldownRequestRef.current[tabId] ?? 0) + 1;
+    kubePodDrilldownRequestRef.current[tabId] = drilldownRequestId;
     const requestId = beginKubeResourceRequest(tabId);
-    setKubeContextTabs((prev) => prev.map((t) => t.id === tabId ? {
-      ...t,
-      namespace: ns,
-      ...(namespaceChanged ? { selectedResourceKeys: [] } : {}),
-      loading: !hasRows,
-      refreshing: hasRows,
+    setKubeContextTabs((previous) => previous.map((tab) => tab.id === tabId ? {
+      ...tab,
+      namespace,
+      kind,
+      selected: 0,
+      selectedResourceKeys: [],
+      podDrilldown: preserveDrilldown && priorDrilldown
+        ? { ...priorDrilldown, containers: [], containerStatuses: undefined, loading: true, error: '' }
+        : undefined,
+      loading: true,
+      refreshing: false,
       error: '',
-      resources: hasRows ? { ...t.resources, items: t.resources.items.map((item) => ({ ...item, loading: true })) } : t.resources,
-    } : t));
+      resources: { ...tab.resources, kind, columns: [], items: [] },
+    } : tab));
+
     try {
-      const [res, podRes] = await Promise.all([
-        window.api.k8sResources(tabId, ns, kind),
-        kind === 'pods' ? Promise.resolve(null) : window.api.k8sResources(tabId, ns, 'pods'),
+      const [resources, podResources] = await Promise.all([
+        window.api.k8sResources(current.context, namespace, kind),
+        kind === 'pods' ? Promise.resolve(null) : window.api.k8sResources(current.context, namespace, 'pods'),
       ]);
       if (!isCurrentKubeResourceRequest(tabId, requestId)) return;
-      setKubeContextTabs((prev) => prev.map((t) => t.id === tabId ? {
-        ...t, resources: { ...res, items: res.items.map((item) => ({ ...item, loading: false })) },
-        selectedResourceKeys: namespaceChanged ? [] : (t.selectedResourceKeys ?? []).filter((key) => res.items.some((item) => item.key === key)),
-        podStatus: summarizeKubePods(podRes?.items ?? res.items), selected: 0, loading: false, refreshing: false,
-      } : t));
-    } catch (err) {
-      if (!isCurrentKubeResourceRequest(tabId, requestId)) return;
-      setKubeContextTabs((prev) => prev.map((t) => t.id === tabId ? {
-        ...t, loading: false, refreshing: false, error: err instanceof Error ? err.message : String(err),
-        resources: { ...t.resources, items: t.resources.items.map((item) => ({ ...item, loading: false })) },
-      } : t));
+      let refreshedDrilldown = preserveDrilldown ? priorDrilldown : undefined;
+      if (preserveDrilldown && priorDrilldown) {
+        const pod = resources.items.find((item) => item.name === priorDrilldown.podName && item.namespace === priorDrilldown.namespace);
+        if (!pod) {
+          refreshedDrilldown = {
+            ...priorDrilldown, containers: [], containerStatuses: undefined, loading: false,
+            error: `Pod ${priorDrilldown.podName} is no longer available in ${namespace}.`,
+          };
+        } else {
+          let containerStatuses = pod.containerStatuses;
+          try {
+            const description = await window.api.k8sDescribeResource(current.context, pod.namespace, 'pods', pod.name);
+            containerStatuses = containerStatusMap(description);
+          } catch {
+            // The fresh pod row still provides a usable container list.
+          }
+          if (!isCurrentKubeResourceRequest(tabId, requestId)
+            || kubePodDrilldownRequestRef.current[tabId] !== drilldownRequestId) return;
+          refreshedDrilldown = {
+            ...priorDrilldown, containers: pod.containers ?? [], containerStatuses, loading: false, error: '',
+          };
+        }
+      }
+      if (!isCurrentKubeResourceRequest(tabId, requestId)
+        || (preserveDrilldown && kubePodDrilldownRequestRef.current[tabId] !== drilldownRequestId)) return;
+      setKubeContextTabs((previous) => previous.map((tab) => tab.id === tabId ? {
+        ...tab,
+        resources,
+        selected: changes.selectedResourceName
+          ? Math.max(0, resources.items.findIndex((item) => item.name === changes.selectedResourceName))
+          : 0,
+        podStatus: summarizeKubePods(podResources?.items ?? resources.items),
+        podDrilldown: refreshedDrilldown,
+        loading: false,
+        refreshing: false,
+        error: '',
+      } : tab));
+    } catch (error) {
+      if (!isCurrentKubeResourceRequest(tabId, requestId)
+        || (preserveDrilldown && kubePodDrilldownRequestRef.current[tabId] !== drilldownRequestId)) return;
+      setKubeContextTabs((previous) => previous.map((tab) => tab.id === tabId ? {
+        ...tab,
+        loading: false,
+        refreshing: false,
+        error: error instanceof Error ? error.message : String(error),
+        ...(preserveDrilldown && tab.podDrilldown ? { podDrilldown: { ...tab.podDrilldown, loading: false, error: error instanceof Error ? error.message : String(error) } } : {}),
+      } : tab));
     }
   }, [beginKubeResourceRequest, isCurrentKubeResourceRequest]);
 
-  // Switch the resource kind of a context tab (deployments → pods → configmaps …).
-  const handleKubeTabKindChange = useCallback(async (tabId: string, kind: string) => {
-    const ns = kubeContextTabsRef.current.find((t) => t.id === tabId)?.namespace ?? 'default';
-    const hasRows = (kubeContextTabsRef.current.find((t) => t.id === tabId)?.resources.items.length ?? 0) > 0;
-    const requestId = beginKubeResourceRequest(tabId);
-    setKubeContextTabs((prev) => prev.map((t) => t.id === tabId ? {
-      ...t, kind, selectedResourceKeys: [], loading: !hasRows, refreshing: hasRows, error: '',
-      resources: hasRows ? { ...t.resources, items: t.resources.items.map((item) => ({ ...item, loading: true })) } : t.resources,
-    } : t));
-    try {
-      const [res, podRes] = await Promise.all([
-        window.api.k8sResources(tabId, ns, kind),
-        kind === 'pods' ? Promise.resolve(null) : window.api.k8sResources(tabId, ns, 'pods'),
-      ]);
-      if (!isCurrentKubeResourceRequest(tabId, requestId)) return;
-      setKubeContextTabs((prev) => prev.map((t) => t.id === tabId ? {
-        ...t, resources: { ...res, items: res.items.map((item) => ({ ...item, loading: false })) }, selectedResourceKeys: [],
-        podStatus: summarizeKubePods(podRes?.items ?? res.items), selected: 0, loading: false, refreshing: false,
-      } : t));
-    } catch (err) {
-      if (!isCurrentKubeResourceRequest(tabId, requestId)) return;
-      setKubeContextTabs((prev) => prev.map((t) => t.id === tabId ? {
-        ...t, loading: false, refreshing: false, error: err instanceof Error ? err.message : String(err),
-        resources: { ...t.resources, items: t.resources.items.map((item) => ({ ...item, loading: false })) },
-      } : t));
-    }
-  }, [beginKubeResourceRequest, isCurrentKubeResourceRequest]);
+  const handleKubeTabNamespaceChange = useCallback((tabId: string, namespace: string) => {
+    void loadKubeContextTab(tabId, { namespace });
+  }, [loadKubeContextTab]);
+
+  // A kind selection always starts with an empty table, even when the same kind is selected again.
+  const handleKubeTabKindChange = useCallback((tabId: string, kind: string) => {
+    void loadKubeContextTab(tabId, { kind });
+  }, [loadKubeContextTab]);
 
   // Pod filters (combinable): owner kinds present in the list.
   const handleKubeTabPodFilterToggle = useCallback((tabId: string, category: string) => {
@@ -1544,7 +1771,7 @@ export function App() {
   // Watch mode: toggle live polling of the tab's resource table.
   const handleKubeTabWatchToggle = useCallback((tabId: string, enabled: boolean) => {
     setKubeContextTabs((prev) => prev.map((t) => t.id === tabId ? { ...t, watch: enabled } : t));
-    if (enabled) refreshKubeTabRef.current(tabId); // immediate refresh on start
+    if (enabled) silentRefreshKubeTabRef.current(tabId); // update in place when watch starts
   }, []);
   // Watch interval in seconds (minimum 1).
   const handleKubeTabWatchInterval = useCallback((tabId: string, seconds: number) => {
@@ -1555,16 +1782,13 @@ export function App() {
     const tab = kubeContextTabsRef.current.find((t) => t.id === tabId);
     if (tab) handleKubeTabNamespaceChange(tabId, tab.namespace);
   }, [handleKubeTabNamespaceChange]);
+  refreshKubeContextTabRef.current = refreshKubeTab;
 
   // Silent refresh for watch mode: update the table in place without the
   // loading state; keep the current list on transient errors.
   const silentRefreshKubeTab = useCallback(async (tabId: string) => {
     const tab = kubeContextTabsRef.current.find((t) => t.id === tabId);
-    if (!tab) return;
-    if (typeof window.api.k8sPodLogStreamStart !== 'function' || typeof window.api.k8sPodLogStreamStop !== 'function') {
-      setKubeWorkloadTabs((prev) => prev.map((t) => t.id === tab.id ? { ...t, watch: false, error: 'Log streaming API is unavailable. Restart DeltaDot to reload the app bridge.' } : t));
-      return;
-    }
+    if (!tab || tab.loading) return;
     if (kubeResourceInFlightRef.current.has(tabId)) return;
     kubeResourceInFlightRef.current.add(tabId);
     const requestId = beginKubeResourceRequest(tabId);
@@ -1655,6 +1879,51 @@ export function App() {
     });
   }, [showStatus]);
 
+  const setKubeActionRowsLoading = useCallback((tabId: string, kind: string, keys: string[], loading: boolean) => {
+    const keySet = new Set(keys);
+    setKubeContextTabs((previous) => previous.map((tab) => tab.id === tabId && tab.kind === kind ? {
+      ...tab,
+      resources: { ...tab.resources, items: tab.resources.items.map((item) => keySet.has(item.key) ? { ...item, loading } : item) },
+    } : tab));
+  }, []);
+
+  const updateKubeRowsAfterAction = useCallback((tabId: string, kind: string, pendingKeys: string[], deletedKeys: string[], deploymentDetails: Map<string, KubeDeploymentDetail>) => {
+    const pendingSet = new Set(pendingKeys);
+    const deletedSet = new Set(deletedKeys);
+    setKubeContextTabs((previous) => previous.map((tab) => {
+      if (tab.id !== tabId || tab.kind !== kind) return tab;
+      let removedBeforeSelection = 0;
+      const items = tab.resources.items.flatMap((item, index) => {
+        if (deletedSet.has(item.key)) {
+          if (index < tab.selected) removedBeforeSelection += 1;
+          return [];
+        }
+        const detail = deploymentDetails.get(item.key);
+        return [{
+          ...item,
+          ...(pendingSet.has(item.key) ? { loading: false } : {}),
+          ...(detail ? {
+            updatedAt: detail.lastUpdated || item.updatedAt,
+            cells: {
+              ...item.cells,
+              ready: `${detail.ready}/${detail.replicas}`,
+              image: detail.containers[0]?.image ?? item.cells.image ?? '',
+              strategy: detail.strategyType ?? item.cells.strategy ?? '',
+            },
+          } : {}),
+        }];
+      });
+      const selectedResourceKeys = (tab.selectedResourceKeys ?? []).filter((key) => !deletedSet.has(key));
+      return {
+        ...tab,
+        resources: { ...tab.resources, items },
+        selectedResourceKeys,
+        selected: items.length ? Math.min(Math.max(0, tab.selected - removedBeforeSelection), items.length - 1) : 0,
+        ...(kind === 'pods' ? { podStatus: summarizeKubePods(items) } : {}),
+      };
+    }));
+  }, []);
+
   const confirmKubeBulkAction = useCallback(async () => {
     const action = kubeBulkConfirm;
     if (!action) return;
@@ -1664,6 +1933,8 @@ export function App() {
       return;
     }
     setKubeBulkConfirm(null);
+    const targetKeys = action.targets.map((target) => target.key);
+    setKubeActionRowsLoading(action.tabId, action.kind, targetKeys, true);
     const completed: string[] = [];
     const failures: Array<{ target: string; message: string }> = [];
     for (const target of action.targets) {
@@ -1678,10 +1949,22 @@ export function App() {
         failures.push({ target: `${target.namespace ? `${target.namespace}/` : ''}${target.name}`, message: err instanceof Error ? err.message : String(err) });
       }
     }
+    const deletedKeys = action.action === 'delete' ? completed : [];
+    const deploymentDetails = new Map<string, KubeDeploymentDetail>();
+    if (action.action === 'restart') {
+      await Promise.all(action.targets.filter((target) => completed.includes(target.key)).map(async (target) => {
+        try {
+          const detail = await window.api.k8sDeploymentDetail(action.context, target.namespace, target.name);
+          deploymentDetails.set(target.key, detail);
+        } catch {
+          // Keep the existing row values if its targeted detail read fails.
+        }
+      }));
+    }
+    updateKubeRowsAfterAction(action.tabId, action.kind, targetKeys, deletedKeys, deploymentDetails);
     setKubeContextTabs((prev) => prev.map((tab) => tab.id === action.tabId
       ? { ...tab, selectionMode: false, selectedResourceKeys: [] }
       : tab));
-    refreshKubeTabRef.current(action.tabId);
     const operation = action.action === 'delete' ? 'deleted' : 'restarted';
     const failureByTarget = new Map(failures.map((failure) => [failure.target, failure.message]));
     const results = action.targets.map((target) => {
@@ -1690,7 +1973,7 @@ export function App() {
       return failure ? `Failed · ${label}: ${failure}` : `Success · ${label} ${operation}`;
     });
     showStatus(`${completed.length} ${operation}; ${failures.length} failed.\n${results.join('\n')}`, failures.length > 0);
-  }, [kubeBulkConfirm, showStatus]);
+  }, [kubeBulkConfirm, setKubeActionRowsLoading, showStatus, updateKubeRowsAfterAction]);
 
   const requestKubeRestart = useCallback((all: boolean) => {
     const tab = kubeContextTabsRef.current.find((t) => t.id === kubeActiveTabRef.current);
@@ -1737,22 +2020,50 @@ export function App() {
     if (!action) return;
     if (action.productionGuard && (action.type === 'all-deployments' || typedName !== action.name)) return;
     setKubeConfirm(null);
+    const tab = kubeContextTabsRef.current.find((item) => item.id === action.tabId);
+    const kind = action.kind ?? tab?.kind;
+    const targets = tab && kind ? tab.resources.items.filter((item) => {
+      if (action.type === 'all-deployments') return !action.namespace || action.namespace === '*' || item.namespace === action.namespace;
+      return item.name === action.name && item.namespace === action.namespace;
+    }) : [];
+    const targetKeys = targets.map((item) => item.key);
+    if (kind && targetKeys.length) setKubeActionRowsLoading(action.tabId, kind, targetKeys, true);
     try {
       if (action.type === 'delete-resource' && action.name && action.kind) {
         await window.api.k8sDeleteResource(action.context, action.namespace, action.kind as any, action.name);
+        updateKubeRowsAfterAction(action.tabId, kind ?? action.kind, targetKeys, targetKeys, new Map());
         showStatus(`Deleted ${action.kindLabel?.toLowerCase() ?? 'resource'} ${action.name}`);
       } else if (action.type === 'deployment' && action.name) {
         await window.api.k8sRestartDeployment(action.context, action.namespace, action.name);
+        const details = new Map<string, KubeDeploymentDetail>();
+        const target = targets[0];
+        if (target) {
+          try {
+            details.set(target.key, await window.api.k8sDeploymentDetail(action.context, target.namespace, target.name));
+          } catch {
+            // Preserve the current row values if the targeted detail read fails.
+          }
+        }
+        updateKubeRowsAfterAction(action.tabId, kind ?? 'deployments', targetKeys, [], details);
         showStatus(`Restart requested for ${action.name}`);
       } else {
         const result = await window.api.k8sRestartAllDeployments(action.context, action.namespace);
+        const details = new Map<string, KubeDeploymentDetail>();
+        await Promise.all(targets.map(async (target) => {
+          try {
+            details.set(target.key, await window.api.k8sDeploymentDetail(action.context, target.namespace, target.name));
+          } catch {
+            // Preserve the current row values if the targeted detail read fails.
+          }
+        }));
+        updateKubeRowsAfterAction(action.tabId, kind ?? 'deployments', targetKeys, [], details);
         showStatus(`Restart requested for ${result.count}; ${result.failures.length} failed`, result.failures.length > 0);
       }
-      refreshKubeTabRef.current(action.tabId);
     } catch (err) {
+      if (kind && targetKeys.length) updateKubeRowsAfterAction(action.tabId, kind, targetKeys, [], new Map());
       showStatus(err instanceof Error ? err.message : String(err), true);
     }
-  }, [kubeConfirm, showStatus]);
+  }, [kubeConfirm, setKubeActionRowsLoading, showStatus, updateKubeRowsAfterAction]);
 
   const requestKubeResourceDelete = useCallback(() => {
     const tab = kubeContextTabsRef.current.find((t) => t.id === kubeActiveTabRef.current);
@@ -1820,16 +2131,65 @@ export function App() {
     return window.api.k8sDescribeResource(tab.context, row.namespace, tab.kind as KubeResourceKind, row.name);
   }, []);
 
+  const loadKubeWorkloadTab = useCallback(async (workload: KubeWorkloadTab) => {
+    if (workload.mode === 'pod-logs') return;
+    const requestId = (kubeWorkloadRequestRef.current[workload.id] ?? 0) + 1;
+    kubeWorkloadRequestRef.current[workload.id] = requestId;
+    setKubeWorkloadTabs((previous) => previous.map((tab) => tab.id === workload.id ? {
+      ...tab,
+      detail: null,
+      pods: null,
+      containers: workload.mode === 'pod-containers' ? [] : tab.containers,
+      loading: true,
+      podsLoading: workload.mode !== 'pod-containers',
+      error: '',
+    } : tab));
+
+    try {
+      if (workload.mode === 'pod-containers') {
+        const pods = await window.api.k8sResources(workload.context, workload.namespace, 'pods');
+        if (kubeWorkloadRequestRef.current[workload.id] !== requestId) return;
+        const pod = pods.items.find((item) => item.name === workload.name);
+        if (!pod) throw new Error(`Pod ${workload.name} was not found in ${workload.context}/${workload.namespace}.`);
+        setKubeWorkloadTabs((previous) => previous.map((tab) => tab.id === workload.id ? {
+          ...tab,
+          containers: pod.containers ?? [],
+          selectedContainer: Math.min(tab.selectedContainer ?? 0, Math.max(0, (pod.containers?.length ?? 1) - 1)),
+          loading: false,
+          podsLoading: false,
+          error: '',
+        } : tab));
+        return;
+      }
+
+      const [detail, pods] = await Promise.all([
+        window.api.k8sDeploymentDetail(workload.context, workload.namespace, workload.name),
+        window.api.k8sDeploymentPods(workload.context, workload.namespace, workload.name),
+      ]);
+      if (kubeWorkloadRequestRef.current[workload.id] !== requestId) return;
+      setKubeWorkloadTabs((previous) => previous.map((tab) => tab.id === workload.id ? {
+        ...tab, detail, pods, loading: false, podsLoading: false, error: '',
+      } : tab));
+    } catch (error) {
+      if (kubeWorkloadRequestRef.current[workload.id] !== requestId) return;
+      setKubeWorkloadTabs((previous) => previous.map((tab) => tab.id === workload.id ? {
+        ...tab, detail: null, pods: null, loading: false, podsLoading: false,
+        error: error instanceof Error ? error.message : String(error),
+      } : tab));
+    }
+  }, []);
+
   // Open a deployment in its own workload tab (reuses the tab if already open).
   const openKubeWorkload = useCallback(async (i: number) => {
-    const tab = kubeContextTabs.find((t) => t.id === kubeActiveTab) ?? kubeContextTabs[0];
+    const tab = kubeContextTabsRef.current.find((t) => t.id === kubeActiveTabRef.current) ?? kubeContextTabsRef.current[0];
     const row = tab?.resources.items[i];
     if (!tab || !row || tab.kind !== 'deployments') return;
     setKubeContextTabs((prev) => prev.map((t) => t.id === tab.id ? { ...t, selected: i } : t));
     const id = `${row.namespace}/${row.name}`;
-    const existing = kubeWorkloadTabs.find((t) => t.id === id);
+    const existing = kubeWorkloadTabsRef.current.find((t) => t.id === id);
     if (existing) {
       setKubeActiveTab(id);
+      void loadKubeWorkloadTab(existing);
       return;
     }
     const newTab: KubeWorkloadTab = {
@@ -1838,21 +2198,15 @@ export function App() {
     };
     setKubeWorkloadTabs((prev) => [...prev, newTab]);
     setKubeActiveTab(id);
-    try {
-      const [detail, pods] = await Promise.all([
-        window.api.k8sDeploymentDetail(tab.context, row.namespace, row.name),
-        window.api.k8sDeploymentPods(tab.context, row.namespace, row.name),
-      ]);
-      setKubeWorkloadTabs((prev) => prev.map((t) => t.id === id ? { ...t, detail, pods, loading: false, podsLoading: false } : t));
-    } catch (err) {
-      setKubeWorkloadTabs((prev) => prev.map((t) => t.id === id ? { ...t, loading: false, podsLoading: false, error: err instanceof Error ? err.message : String(err) } : t));
-    }
-  }, [kubeActiveTab, kubeContextTabs, kubeWorkloadTabs]);
+    void loadKubeWorkloadTab(newTab);
+  }, [loadKubeWorkloadTab]);
 
   const openKubeContextPod = useCallback(async (i: number) => {
     const tab = kubeContextTabsRef.current.find((t) => t.id === kubeActiveTabRef.current);
     const pod = tab?.resources.items[i];
     if (!tab || !pod || tab.kind !== 'pods') return;
+    const requestId = (kubePodDrilldownRequestRef.current[tab.id] ?? 0) + 1;
+    kubePodDrilldownRequestRef.current[tab.id] = requestId;
     setKubeContextTabs((prev) => prev.map((t) => t.id === tab.id ? {
       ...t,
       podDrilldown: {
@@ -1866,6 +2220,7 @@ export function App() {
     setKubeActiveTab(tab.id);
     try {
       const json = await window.api.k8sDescribeResource(tab.context, pod.namespace, 'pods', pod.name);
+      if (kubePodDrilldownRequestRef.current[tab.id] !== requestId) return;
       const statuses = containerStatusMap(json);
       setKubeContextTabs((prev) => prev.map((t) => t.id === tab.id && t.podDrilldown?.podName === pod.name
         ? { ...t, podDrilldown: { ...t.podDrilldown, containerStatuses: statuses } }
@@ -1901,16 +2256,19 @@ export function App() {
     setKubeWorkloadTabs((prev) => [...prev, logTab]);
     setKubeActiveTab(id);
     try {
-      const logs = await window.api.k8sPodLogs(tab.context, drilldown.namespace, drilldown.podName, container);
+      const result = await window.api.k8sPodLogs(tab.context, drilldown.namespace, drilldown.podName, container, KUBE_LOG_INITIAL_LINES + 1);
+      const { logs, hasMore } = prepareInitialKubeLogWindow(result);
       kubeLogSnapshotsRef.current[id] = logs;
-      setKubeWorkloadTabs((prev) => prev.map((t) => t.id === id ? { ...t, logs, loading: false, logsLoading: false } : t));
+      setKubeWorkloadTabs((prev) => prev.map((t) => t.id === id ? { ...t, logs, logsHasMore: hasMore, loading: false, logsLoading: false } : t));
     } catch (err) {
       setKubeWorkloadTabs((prev) => prev.map((t) => t.id === id ? { ...t, loading: false, logsLoading: false, error: err instanceof Error ? err.message : String(err) } : t));
     }
   }, []);
 
   const closeKubePodDrilldown = useCallback(() => {
-    setKubeContextTabs((prev) => prev.map((t) => t.id === kubeActiveTabRef.current ? { ...t, podDrilldown: undefined } : t));
+    const tabId = kubeActiveTabRef.current;
+    kubePodDrilldownRequestRef.current[tabId] = (kubePodDrilldownRequestRef.current[tabId] ?? 0) + 1;
+    setKubeContextTabs((prev) => prev.map((t) => t.id === tabId ? { ...t, podDrilldown: undefined } : t));
   }, []);
 
   const toggleKubeLogWatch = useCallback((enabled: boolean) => {
@@ -1952,7 +2310,7 @@ export function App() {
     if (!tab || !tab.container) return;
     setKubeWorkloadTabs((prev) => prev.map((t) => t.id === tab.id ? { ...t, logsRefreshing: true } : t));
     try {
-      const logs = await window.api.k8sPodLogs(tab.context, tab.namespace, tab.name, tab.container);
+      const logs = await window.api.k8sPodLogs(tab.context, tab.namespace, tab.name, tab.container, KUBE_LOG_INITIAL_LINES);
       const previousSnapshot = kubeLogSnapshotsRef.current[tab.id] ?? '';
       const wasCleared = kubeClearedLogsRef.current.has(tab.id);
       const incoming = wasCleared ? getKubeLogDelta(previousSnapshot, logs) : logs;
@@ -1962,6 +2320,30 @@ export function App() {
         : t));
     } catch (err) {
       setKubeWorkloadTabs((prev) => prev.map((t) => t.id === tab.id ? { ...t, logsRefreshing: false, error: err instanceof Error ? err.message : String(err) } : t));
+    }
+  }, []);
+
+  const loadPreviousKubeLogs = useCallback(async () => {
+    const tab = kubeWorkloadTabsRef.current.find((item) => item.id === kubeActiveTabRef.current && item.mode === 'pod-logs');
+    if (!tab?.container || tab.logsLoadingPrevious || !tab.logsHasMore) return;
+    const currentLineCount = getKubeLogLines(tab.logs ?? '').length;
+    const targetLineCount = currentLineCount + KUBE_LOG_PAGE_LINES;
+    setKubeWorkloadTabs((previous) => previous.map((item) => item.id === tab.id ? { ...item, logsLoadingPrevious: true } : item));
+    try {
+      const result = await window.api.k8sPodLogs(tab.context, tab.namespace, tab.name, tab.container, targetLineCount + 1);
+      const resultLines = getKubeLogLines(result);
+      const olderWindow = resultLines.slice(-targetLineCount).join('\n');
+      const hasMore = resultLines.length > targetLineCount;
+      const latestSnapshot = kubeLogSnapshotsRef.current[tab.id] ?? tab.logs ?? '';
+      const logs = mergeKubeLogSnapshot(olderWindow, latestSnapshot);
+      kubeLogSnapshotsRef.current[tab.id] = logs;
+      setKubeWorkloadTabs((previous) => previous.map((item) => item.id === tab.id
+        ? { ...item, logs, logsHasMore: hasMore, logsExpanded: true, logsLoadingPrevious: false, error: '' }
+        : item));
+    } catch (error) {
+      setKubeWorkloadTabs((previous) => previous.map((item) => item.id === tab.id
+        ? { ...item, logsLoadingPrevious: false, error: error instanceof Error ? error.message : String(error) }
+        : item));
     }
   }, []);
 
@@ -2018,9 +2400,10 @@ export function App() {
     setKubeWorkloadTabs((prev) => [...prev, logTab]);
     setKubeActiveTab(id);
     try {
-      const logs = await window.api.k8sPodLogs(workload.context, pod.namespace, pod.name, container);
+      const result = await window.api.k8sPodLogs(workload.context, pod.namespace, pod.name, container, KUBE_LOG_INITIAL_LINES + 1);
+      const { logs, hasMore } = prepareInitialKubeLogWindow(result);
       kubeLogSnapshotsRef.current[id] = logs;
-      setKubeWorkloadTabs((prev) => prev.map((t) => t.id === id ? { ...t, logs, loading: false, logsLoading: false } : t));
+      setKubeWorkloadTabs((prev) => prev.map((t) => t.id === id ? { ...t, logs, logsHasMore: hasMore, loading: false, logsLoading: false } : t));
     } catch (err) {
       setKubeWorkloadTabs((prev) => prev.map((t) => t.id === id ? { ...t, loading: false, logsLoading: false, error: err instanceof Error ? err.message : String(err) } : t));
     }
@@ -2045,9 +2428,10 @@ export function App() {
     setKubeWorkloadTabs((prev) => [...prev, logTab]);
     setKubeActiveTab(id);
     try {
-      const logs = await window.api.k8sPodLogs(containerTab.context, containerTab.namespace, containerTab.name, container);
+      const result = await window.api.k8sPodLogs(containerTab.context, containerTab.namespace, containerTab.name, container, KUBE_LOG_INITIAL_LINES + 1);
+      const { logs, hasMore } = prepareInitialKubeLogWindow(result);
       kubeLogSnapshotsRef.current[id] = logs;
-      setKubeWorkloadTabs((prev) => prev.map((t) => t.id === id ? { ...t, logs, loading: false, logsLoading: false } : t));
+      setKubeWorkloadTabs((prev) => prev.map((t) => t.id === id ? { ...t, logs, logsHasMore: hasMore, loading: false, logsLoading: false } : t));
     } catch (err) {
       setKubeWorkloadTabs((prev) => prev.map((t) => t.id === id ? { ...t, loading: false, logsLoading: false, error: err instanceof Error ? err.message : String(err) } : t));
     }
@@ -2079,9 +2463,10 @@ export function App() {
         return;
       }
       setKubeWorkloadTabs((previous) => previous.map((tab) => tab.id === id ? { ...tab, name: pod.name, namespace: pod.namespace, label: `logs · ${container}`, container } : tab));
-      const logs = await window.api.k8sPodLogs(entry.context, pod.namespace, pod.name, container);
+      const result = await window.api.k8sPodLogs(entry.context, pod.namespace, pod.name, container, KUBE_LOG_INITIAL_LINES + 1);
+      const { logs, hasMore } = prepareInitialKubeLogWindow(result);
       kubeLogSnapshotsRef.current[id] = logs;
-      setKubeWorkloadTabs((previous) => previous.map((tab) => tab.id === id ? { ...tab, logs, loading: false, logsLoading: false } : tab));
+      setKubeWorkloadTabs((previous) => previous.map((tab) => tab.id === id ? { ...tab, logs, logsHasMore: hasMore, loading: false, logsLoading: false } : tab));
     } catch (error) {
       showStatusRef.current(error instanceof Error ? error.message : String(error), true);
     }
@@ -2091,9 +2476,13 @@ export function App() {
     setView('k8s');
     setKubeError('');
     const namespace = entry.namespace || 'default';
+    let activeRequest: { id: string; requestId: number } | undefined;
     try {
       if (entry.kind === 'Deployment') {
         const id = `${namespace}/${entry.name}/dashboard-${Date.now()}`;
+        const requestId = (kubeWorkloadRequestRef.current[id] ?? 0) + 1;
+        kubeWorkloadRequestRef.current[id] = requestId;
+        activeRequest = { id, requestId };
         const pendingWorkload: KubeWorkloadTab = {
           id, context: entry.context, name: entry.name, namespace, mode: 'deployment',
           detail: null, pods: null, selectedPod: 0, loading: true, podsLoading: true,
@@ -2104,6 +2493,7 @@ export function App() {
           window.api.k8sDeploymentDetail(entry.context, namespace, entry.name),
           window.api.k8sDeploymentPods(entry.context, namespace, entry.name),
         ]);
+        if (kubeWorkloadRequestRef.current[id] !== requestId) return;
         const workload: KubeWorkloadTab = {
           id, context: entry.context, name: entry.name, namespace, mode: 'deployment',
           detail, pods, selectedPod: 0, loading: false, podsLoading: false,
@@ -2112,6 +2502,9 @@ export function App() {
         return;
       }
       const id = `${entry.context}/${namespace}/${entry.name}/containers/dashboard-${Date.now()}`;
+      const requestId = (kubeWorkloadRequestRef.current[id] ?? 0) + 1;
+      kubeWorkloadRequestRef.current[id] = requestId;
+      activeRequest = { id, requestId };
       const pendingPodTab: KubeWorkloadTab = {
         id, context: entry.context, name: entry.name, namespace,
         mode: 'pod-containers', detail: null, containers: [], selectedContainer: 0, loading: true,
@@ -2119,6 +2512,7 @@ export function App() {
       setKubeWorkloadTabs((previous) => [...previous, pendingPodTab]);
       setKubeActiveTab(id);
       const pods = await window.api.k8sResources(entry.context, namespace, 'pods');
+      if (kubeWorkloadRequestRef.current[id] !== requestId) return;
       const pod = pods.items.find((item) => item.name === entry.name);
       if (!pod) {
         showStatusRef.current(`Pod ${entry.name} was not found in ${entry.context}/${namespace}.`, true);
@@ -2132,19 +2526,54 @@ export function App() {
       };
       setKubeWorkloadTabs((previous) => previous.map((tab) => tab.id === id ? podTab : tab));
     } catch (error) {
-      showStatusRef.current(error instanceof Error ? error.message : String(error), true);
+      const failedRequest = activeRequest;
+      if (failedRequest && kubeWorkloadRequestRef.current[failedRequest.id] === failedRequest.requestId) {
+        setKubeWorkloadTabs((previous) => previous.map((tab) => tab.id === failedRequest.id ? {
+          ...tab, loading: false, podsLoading: false, error: error instanceof Error ? error.message : String(error),
+        } : tab));
+        showStatusRef.current(error instanceof Error ? error.message : String(error), true);
+      }
     }
   }, []);
 
   // Tab-by-tab compare: right-click a context tab → pick another context →
   // new compare tab; deployments are fetched for both contexts in the source
   // tab's namespace.
+  const loadKubeCompareTab = useCallback(async (compareTab: KubeCompareTab) => {
+    const requestId = kubeCompareRequestRef.current + 1;
+    kubeCompareRequestRef.current = requestId;
+    const loadingTab: KubeCompareTab = {
+      ...compareTab,
+      sides: compareTab.sides.map((side) => ({ ...side, deployments: [], loaded: false })),
+      loading: true,
+      error: '',
+    };
+    setKubeCompareTab(loadingTab);
+    try {
+      const deployments = await Promise.all(loadingTab.sides.map((side) => window.api.k8sDeployments(side.context, loadingTab.namespace)));
+      if (kubeCompareRequestRef.current !== requestId) return;
+      setKubeCompareTab((current) => current ? {
+        ...current,
+        sides: current.sides.map((side, index) => ({ ...side, deployments: deployments[index] ?? [], loaded: true })),
+        loading: false,
+        error: '',
+      } : current);
+    } catch (error) {
+      if (kubeCompareRequestRef.current !== requestId) return;
+      setKubeCompareTab((current) => current ? {
+        ...current,
+        loading: false,
+        error: error instanceof Error ? error.message : String(error),
+      } : current);
+    }
+  }, []);
+
   const openKubeContextCompare = useCallback(async (sourceCtx: string, otherCtx: string) => {
     if (!sourceCtx || otherCtx === sourceCtx) return;
     const sourceTab = kubeContextTabs.find((t) => t.context === sourceCtx) ?? kubeContextTabs.find((t) => t.id === kubeActiveTab) ?? kubeContextTabs[0];
     if (!sourceTab) return;
     const ns = sourceTab.namespace;
-    setKubeCompareTab({
+    const nextCompareTab: KubeCompareTab = {
       sides: [
         { context: sourceTab.context, label: sourceTab.label, deployments: [], loaded: false },
         { context: otherCtx, deployments: [], loaded: false },
@@ -2152,50 +2581,27 @@ export function App() {
       namespace: ns,
       loading: true,
       error: '',
-    });
+    };
+    setKubeCompareTab(nextCompareTab);
     setKubeActiveTab('compare');
-    try {
-      const [d1, d2] = await Promise.all([
-        window.api.k8sDeployments(sourceCtx, ns),
-        window.api.k8sDeployments(otherCtx, ns),
-      ]);
-      setKubeCompareTab((prev) => prev ? {
-        ...prev,
-        sides: [
-          { ...prev.sides[0]!, deployments: d1, loaded: true },
-          { ...prev.sides[1]!, deployments: d2, loaded: true },
-        ],
-        loading: false,
-      } : prev);
-    } catch (err) {
-      setKubeCompareTab((prev) => prev ? { ...prev, loading: false, error: err instanceof Error ? err.message : String(err) } : prev);
-    }
-  }, [kubeActiveTab, kubeContextTabs]);
+    await loadKubeCompareTab(nextCompareTab);
+  }, [kubeActiveTab, kubeContextTabs, loadKubeCompareTab]);
 
   // Append another context column to the compare table.
   const addKubeCompareContext = useCallback(async (ctx: string) => {
     const tab = kubeCompareTabRef.current;
     if (!tab || tab.sides.some((s) => s.context === ctx)) return;
     const openTab = kubeContextTabsRef.current.find((t) => t.context === ctx);
-    setKubeCompareTab({ ...tab, sides: [...tab.sides, { context: ctx, label: openTab?.label, deployments: [], loaded: false }], loading: true, error: '' });
-    try {
-      const deps = await window.api.k8sDeployments(ctx, tab.namespace);
-      setKubeCompareTab((prev) => prev ? {
-        ...prev,
-        sides: prev.sides.map((s, i) => i === prev.sides.length - 1 ? { ...s, deployments: deps, loaded: true } : s),
-        loading: false,
-      } : prev);
-    } catch (err) {
-      setKubeCompareTab((prev) => prev ? { ...prev, loading: false, error: err instanceof Error ? err.message : String(err) } : prev);
-    }
-  }, []);
+    const nextCompareTab = { ...tab, sides: [...tab.sides, { context: ctx, label: openTab?.label, deployments: [], loaded: false }] };
+    await loadKubeCompareTab(nextCompareTab);
+  }, [loadKubeCompareTab]);
 
   // Remove a context column from the compare table (keep at least 2).
   const removeKubeCompareSide = useCallback((index: number) => {
-    setKubeCompareTab((prev) => {
-      if (!prev || prev.sides.length <= 2) return prev;
-      return { ...prev, sides: prev.sides.filter((_, i) => i !== index) };
-    });
+    const tab = kubeCompareTabRef.current;
+    if (!tab || tab.sides.length <= 2) return;
+    kubeCompareRequestRef.current += 1;
+    setKubeCompareTab({ ...tab, sides: tab.sides.filter((_, i) => i !== index), loading: false, error: '' });
   }, []);
 
   // Rename a tab (context, workload or compare) via double-click.
@@ -2212,11 +2618,23 @@ export function App() {
 
   const activateKubeTab = useCallback((id: string) => {
     setKubeActiveTab(id);
-    // Remember the last selected context across launches.
-    if (id !== 'compare' && kubeContextTabsRef.current.some((t) => t.id === id)) {
+    const contextTab = kubeContextTabsRef.current.find((tab) => tab.id === id);
+    if (contextTab) {
+      const hasLoadedResources = contextTab.resources.kind === contextTab.kind && contextTab.resources.columns.length > 0;
+      if (hasLoadedResources) void silentRefreshKubeTab(id);
+      else void loadKubeContextTab(id);
+      // Remember the last selected context across launches.
       window.api.saveKubeContext(id);
+      return;
     }
-  }, []);
+    const workloadTab = kubeWorkloadTabsRef.current.find((tab) => tab.id === id);
+    if (workloadTab) {
+      if (workloadTab.mode !== 'pod-logs') void loadKubeWorkloadTab(workloadTab);
+      return;
+    }
+    if (id === 'compare' && kubeCompareTabRef.current) void loadKubeCompareTab(kubeCompareTabRef.current);
+  }, [loadKubeContextTab, silentRefreshKubeTab, loadKubeWorkloadTab, loadKubeCompareTab]);
+  activateKubeTabRef.current = activateKubeTab;
 
   const closeKubeTab = useCallback((id: string) => {
     const fallbackId = (sourceTabId?: string) => {
@@ -2225,14 +2643,15 @@ export function App() {
       return kubeContextTabs[0]?.id ?? '';
     };
     if (id === 'compare') {
+      kubeCompareRequestRef.current += 1;
       setKubeCompareTab(null);
-      if (kubeActiveTab === 'compare') setKubeActiveTab(fallbackId());
+      if (kubeActiveTab === 'compare') activateKubeTab(fallbackId());
       return;
     }
     if (kubeWorkloadTabs.some((t) => t.id === id)) {
       const closingWorkload = kubeWorkloadTabs.find((t) => t.id === id);
       if (closingWorkload?.mode === 'pod-logs' && typeof window.api.k8sPodLogStreamStop === 'function') void window.api.k8sPodLogStreamStop(id);
-      if (kubeActiveTab === id) setKubeActiveTab(fallbackId(closingWorkload?.sourceTabId));
+      if (kubeActiveTab === id) activateKubeTab(fallbackId(closingWorkload?.sourceTabId));
       setKubeWorkloadTabs((prev) => {
         const next = prev.filter((t) => t.id !== id);
         return next;
@@ -2240,13 +2659,12 @@ export function App() {
       return;
     }
     // Context tab — keep at least one open.
-    setKubeContextTabs((prev) => {
-      if (prev.length <= 1) return prev;
-      const next = prev.filter((t) => t.id !== id);
-      if (kubeActiveTab === id) setKubeActiveTab(next[0]!.id);
-      return next;
-    });
-  }, [kubeActiveTab, kubeWorkloadTabs, kubeContextTabs]);
+    const contexts = kubeContextTabsRef.current;
+    if (contexts.length <= 1) return;
+    const next = contexts.filter((tab) => tab.id !== id);
+    setKubeContextTabs(next);
+    if (kubeActiveTab === id) activateKubeTab(next[0]!.id);
+  }, [kubeActiveTab, kubeWorkloadTabs, kubeContextTabs, activateKubeTab]);
 
   const closeActiveKubeTab = useCallback(() => {
     if (kubeActiveTab === 'compare') closeKubeTab('compare');
@@ -2962,7 +3380,7 @@ export function App() {
   const handleConfigSave = useCallback(async (newConfig: AppConfig) => {
     // Theme is always global — never save to workspace config
     if (activeWorkspaceId) {
-      const { theme: _unused, ...wsConfig } = newConfig;
+      const { theme: _unused, hiddenNavItems: _hiddenNavItems, ...wsConfig } = newConfig;
       await window.api.saveWorkspaceConfig(activeWorkspaceId, wsConfig as AppConfig);
       setWorkspaces(await window.api.loadWorkspaces());
     }
@@ -3145,6 +3563,8 @@ export function App() {
           <RepoList
             onSwitchBranchPair={cycleBranchPair}
             repos={filteredRepos}
+            token={cfg.token}
+            provider={cfg.provider}
             selected={repos[selectedRepo]?.path ?? ''}
             onSelect={(repo) => setSelectedRepo(repos.findIndex((item) => item.path === repo.path))}
             searchQuery={repoSearchQuery}
@@ -3387,6 +3807,12 @@ export function App() {
             searchState={prSearchState}
             autoSearchQuery={autoPRSearchQuery}
             onSearchStateChange={setPRSearchState}
+            onFindJiraTicket={searchPRByJiraKey}
+            savedSearches={jiraPRSearches}
+            selectedSearchedKey={selectedSearchedKey}
+            releaseBranch={cfg.release}
+            onStartBackgroundSearch={startBackgroundJiraSearch}
+            onSelectSearchedKey={setSelectedSearchedKey}
             onSelect={setSelectedPR}
             onBack={() => setView('list')}
             onOpenConfig={() => setView('config')}
@@ -3400,10 +3826,9 @@ export function App() {
               }
             }}
             onStatusFilterChange={setPRStatusFilter}
-            onSearch={searchPRByJiraKey}
             onReviewSearchResult={openSearchPRReview}
-            onSelectPR={() => {
-              const pr = prs[selectedPR];
+            onSelectPR={(selectedPRItem) => {
+              const pr = selectedPRItem ?? prs[selectedPR];
               if (pr && repos.length > 0) {
                 const prRepo = pr.repoName ? repos.find((r) => r.name === pr.repoName) : null;
                 const repo = prRepo ?? repos[selectedRepo];
@@ -3553,6 +3978,9 @@ export function App() {
                 : window.api.saveConfig(nextCfg));
             }}
             onPersist={(deploymentMappingTabs: DeploymentMappingTab[], activeDeploymentMappingTab: string) => {
+              // Notification navigation can select a specific mapping tab once.
+              // After any tab state is persisted, let the workspace's saved active tab win.
+              setNotificationMappingTabId('');
               const activeTab = deploymentMappingTabs.find((tab) => tab.id === activeDeploymentMappingTab);
               const nextCfg = {
                 ...cfg,
@@ -3612,6 +4040,7 @@ export function App() {
             onClosePodDrilldown={closeKubePodDrilldown}
             onToggleLogWatch={toggleKubeLogWatch}
             onRefreshLogs={refreshKubeLogs}
+            onLoadPreviousLogs={loadPreviousKubeLogs}
             onDownloadLogs={downloadKubeLogs}
             onClearLogs={clearKubeLogs}
             onToggleLogWrap={toggleKubeLogWrap}
@@ -3639,6 +4068,7 @@ export function App() {
         <>
           <AppNav
             currentView={view}
+            hiddenItems={cfg?.hiddenNavItems}
             onHome={() => setView('home')}
             onNavigate={(nextView) => nextView === 'review'
               ? (reviewContext.prNumber ? setView('review') : setView('prs'))

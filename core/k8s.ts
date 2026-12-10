@@ -708,6 +708,7 @@ const RESOURCE_SPECS: Record<string, ResourceSpec> = {
       { key: 'name', label: 'NAME' },
       { key: 'namespace', label: 'NAMESPACE' },
       { key: 'ready', label: 'READY', format: 'ready' },
+      { key: 'podStatus', label: 'STATUS' },
       { key: 'image', label: 'IMAGE', format: 'image' },
       { key: 'strategy', label: 'STRATEGY' },
       { key: 'age', label: 'AGE', format: 'age' },
@@ -943,8 +944,63 @@ export async function getKubeResources(
     const raw: any[] = res?.items ?? [];
     const items = raw.filter((item) => !(spec.exclude?.(item) ?? false));
 
+    // Collect the exact pod status values for each deployment row.
+    if (kindId === 'deployments' && items.length > 0) {
+      const core = kc.makeApiClient(k8s.CoreV1Api);
+      let podRes: any;
+      try {
+        podRes = resourceNamespace
+          ? await core.listNamespacedPod({ namespace: resourceNamespace })
+          : await core.listPodForAllNamespaces({});
+      } catch {
+        for (const deployment of items) deployment.__podStatusFallback = 'Unknown';
+      }
+      const pods: any[] = podRes?.items ?? [];
+      if (podRes) for (const deployment of items) {
+        const selector = deployment.spec?.selector ?? {};
+        const labels = selector.matchLabels ?? {};
+        const expressions = selector.matchExpressions ?? [];
+        const selectedPods = pods.filter((pod) => {
+          if (pod.metadata?.namespace !== deployment.metadata?.namespace) return false;
+          const podLabels = pod.metadata?.labels ?? {};
+          if (!Object.entries(labels).every(([key, value]) => podLabels[key] === value)) return false;
+          return expressions.every((expression: any) => {
+            const value = podLabels[expression.key];
+            const values: string[] = expression.values ?? [];
+            if (expression.operator === 'In') return value !== undefined && values.includes(value);
+            if (expression.operator === 'NotIn') return value === undefined || !values.includes(value);
+            if (expression.operator === 'Exists') return value !== undefined;
+            if (expression.operator === 'DoesNotExist') return value === undefined;
+            return false;
+          });
+        });
+        const statusCounts: Record<string, number> = {};
+        const podStatuses: Array<{ pod: any; status: string; updatedAt: string }> = [];
+        for (const pod of selectedPods) {
+          const status = podHealthStatus(pod, pod.status?.containerStatuses ?? []);
+          podStatuses.push({ pod, status, updatedAt: resourceUpdatedAt('pods', pod) });
+          statusCounts[status] = (statusCounts[status] ?? 0) + 1;
+        }
+        const latestIssue = podStatuses
+          .filter(({ status }) => status !== 'Running' && status !== 'Succeeded')
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+        deployment.__podStatus = latestIssue?.status ?? '';
+        deployment.__podStatusTitle = latestIssue
+          ? `${latestIssue.pod.metadata?.name ?? 'Pod'} · updated ${latestIssue.updatedAt || 'time unavailable'}`
+          : '';
+        deployment.__podStatusCounts = JSON.stringify(statusCounts);
+        deployment.__podStatusFallback = selectedPods.length === 0 ? 'No pods' : '';
+      }
+    }
+
     const resourceItems = items.map((item) => {
       const cells = spec.extract(item);
+      if (kindId === 'deployments') {
+        cells.podStatus = item.__podStatus ?? '';
+        cells.podStatusTitle = item.__podStatusTitle ?? '';
+        cells.podStatusCounts = item.__podStatusCounts ?? '{}';
+        cells.podStatusFallback = item.__podStatusFallback ?? 'Unknown';
+      }
       return {
         key: `${cells.namespace ? `${cells.namespace}/` : ''}${cells.name}`,
         name: cells.name,

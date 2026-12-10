@@ -1,12 +1,15 @@
 import React, { useState, useEffect } from 'react';
-import type { RepoState } from '../../core/types.js';
+import type { Provider, RepoState } from '../../core/types.js';
 import { SPINNER, truncate } from '../../core/utils.js';
 import { RepoChangesDrawer } from './RepoChangesDrawer.js';
 import { ForceFetchDrawer } from './ForceFetchDrawer.js';
 import { RepoDetailDrawer } from './RepoDetailDrawer.js';
+import { RepoSecurityDrawer } from './RepoSecurityDrawer.js';
 
 interface RepoListProps {
   repos: RepoState[];
+  token: string;
+  provider: Provider;
   selected: string;
   onSelect: (repo: RepoState) => void;
   isSyncing: boolean;
@@ -98,7 +101,7 @@ function RemoveRepoDialog({ repo, onCancel, onRemove }: { repo: RepoState; onCan
   </section></div>;
 }
 
-export function RepoList({ repos, selected, onSelect, isSyncing, syncProgress, base, release, onSwitchBranchPair, onSyncAll, searchQuery, onSearchQueryChange, onOpenCommits, onRemoveRepo, onOpenPRs, onSyncRepo, onForceFetchComplete, onOpenCompare, onOpenRemote, onCopyPath, onCopyRemote, ignoredRepoPaths, onToggleIgnoreRepo, openPRCounts, statusFilter, onStatusFilterChange }: RepoListProps) {
+export function RepoList({ repos, token, provider, selected, onSelect, isSyncing, syncProgress, base, release, onSwitchBranchPair, onSyncAll, searchQuery, onSearchQueryChange, onOpenCommits, onRemoveRepo, onOpenPRs, onSyncRepo, onForceFetchComplete, onOpenCompare, onOpenRemote, onCopyPath, onCopyRemote, ignoredRepoPaths, onToggleIgnoreRepo, openPRCounts, statusFilter, onStatusFilterChange }: RepoListProps) {
   const [frame, setFrame] = useState(0);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; repo: RepoState } | null>(null);
   const [contextMenuPosition, setContextMenuPosition] = useState({ x: 0, y: 0 });
@@ -106,7 +109,7 @@ export function RepoList({ repos, selected, onSelect, isSyncing, syncProgress, b
   const [showIgnored, setShowIgnored] = useState(false);
   const [changesRepo, setChangesRepo] = useState<RepoState | null>(null);
   const [removeRepoTarget, setRemoveRepoTarget] = useState<RepoState | null>(null);
-  const [drawerMode, setDrawerMode] = useState<'changes' | 'force-fetch' | 'details'>('changes');
+  const [drawerMode, setDrawerMode] = useState<'changes' | 'force-fetch' | 'details' | 'security'>('changes');
   const [localSummaries, setLocalSummaries] = useState<Record<string, { files: number; commitsAhead: number | null }>>({});
   const ignoredSet = new Set(ignoredRepoPaths);
   const availableRepos = showIgnored ? repos : repos.filter((repo) => !ignoredSet.has(repo.path));
@@ -325,6 +328,7 @@ export function RepoList({ repos, selected, onSelect, isSyncing, syncProgress, b
           <div ref={contextMenuRef} className="repo-context-menu" style={{ left: contextMenuPosition.x, top: contextMenuPosition.y }} role="menu" aria-label={`Actions for ${contextMenu.repo.name}`}>
             <div className="repo-context-heading">{contextMenu.repo.name}</div>
             <button type="button" onClick={() => { setContextMenu(null); setDrawerMode('details'); setChangesRepo(contextMenu.repo); }}><MenuIcon name="details" /><span>View Details</span></button>
+            <button type="button" onClick={() => { setContextMenu(null); setDrawerMode('security'); setChangesRepo(contextMenu.repo); }}><MenuIcon name="ignore" /><span>Security and Quality</span></button>
             <button type="button" onClick={() => { setContextMenu(null); onOpenCommits(contextMenu.repo); }}><MenuIcon name="commits" /><span>Open Commits</span><kbd>↵</kbd></button>
             <button type="button" onClick={() => { setContextMenu(null); onOpenPRs(contextMenu.repo); }}><MenuIcon name="pulls" /><span>View Pull Requests</span><kbd>p</kbd></button>
             <button type="button" onClick={() => { setContextMenu(null); onSyncRepo(contextMenu.repo); }}><MenuIcon name="sync" /><span>Sync Repository</span><kbd>s</kbd></button>
@@ -345,6 +349,8 @@ export function RepoList({ repos, selected, onSelect, isSyncing, syncProgress, b
       )}
       {changesRepo && (drawerMode === 'details'
         ? <RepoDetailDrawer key={`details-${changesRepo.path}`} repo={repos.find((repo) => repo.path === changesRepo.path) ?? changesRepo} base={base} release={release} onClose={() => setChangesRepo(null)} onRemove={onRemoveRepo} />
+        : drawerMode === 'security'
+        ? <RepoSecurityDrawer key={`security-${changesRepo.path}`} repo={repos.find((repo) => repo.path === changesRepo.path) ?? changesRepo} token={token} provider={provider} onClose={() => setChangesRepo(null)} />
         : drawerMode === 'force-fetch'
         ? <ForceFetchDrawer key={`force-${changesRepo.path}`} repo={repos.find((repo) => repo.path === changesRepo.path) ?? changesRepo} base={base} release={release} onClose={() => setChangesRepo(null)} onComplete={onForceFetchComplete} />
         : <RepoChangesDrawer key={`changes-${changesRepo.path}`} repo={repos.find((repo) => repo.path === changesRepo.path) ?? changesRepo} onClose={() => setChangesRepo(null)} onRefresh={async (fetchMode) => { await onSyncRepo(repos.find((repo) => repo.path === changesRepo.path) ?? changesRepo, fetchMode); }} />)}

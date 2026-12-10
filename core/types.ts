@@ -233,7 +233,7 @@ export interface InfraSimulatorSettings {
 export type NotificationCategory = 'repositories' | 'prs' | 'kubernetes' | 'mapping';
 export type NotificationDestination =
   | { view: 'list'; repoPath?: string }
-  | { view: 'prs' }
+  | { view: 'prs'; searchedKey?: string }
   | { view: 'k8s'; context: string; namespace?: string; resourceName?: string; resourceKind?: KubeResourceKind }
   | { view: 'mapping'; tabId?: string };
 
@@ -246,6 +246,13 @@ export interface AppNotification {
   requestedAt?: string;
   readAt: string | null;
   destination: NotificationDestination;
+}
+
+export interface JiraPRSearchRepoState { name: string; path: string; status: 'pending' | 'completed' | 'failed'; error: string | undefined; }
+export interface JiraPRSearch {
+  workspace: string; key: string; jira: JiraIssue; prs: Array<PR & { mergedAt?: string; mergedBy?: string }>;
+  repos: JiraPRSearchRepoState[]; status: 'running' | 'completed' | 'partial' | 'interrupted';
+  updatedAt: string; startedAt: string;
 }
 
 export interface NotificationPreferences {
@@ -310,6 +317,7 @@ export interface AppConfig {
   aiModel: string;
   aiSystemPrompt: string;
   theme: ThemeMode;
+  hiddenNavItems?: Array<'dashboard' | 'list' | 'prs' | 'review' | 'k8s' | 'mapping' | 'infrastructure' | 'config'>;
   defaultView?: 'list' | 'prs';
   ignoredRepos?: string[];
   deploymentMappings?: DeploymentMapping[];
@@ -493,6 +501,9 @@ export interface PR {
   repoName: string;
   approved: boolean;
   hasConflicts?: boolean;
+  additions?: number;
+  deletions?: number;
+  changedFiles?: number;
 }
 
 export interface PRPage {
@@ -742,6 +753,9 @@ export interface KubeWorkloadTab {
   podsLoading?: boolean;
   logsLoading?: boolean;
   logsRefreshing?: boolean;
+  logsLoadingPrevious?: boolean;
+  logsHasMore?: boolean;
+  logsExpanded?: boolean;
   error?: string;
 }
 
@@ -751,6 +765,8 @@ export interface KubePodDrilldown {
   containers: string[];
   containerStatuses?: Record<string, string>;
   selectedContainer: number;
+  loading?: boolean;
+  error?: string;
 }
 
 export interface KubeCompareSide {

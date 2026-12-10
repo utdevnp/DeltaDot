@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import { homedir } from 'os';
-import type { AppConfig, AppNotification, RepoState, RepoGitInfo, DeploymentTagComparison, CacheFile, Provider, CommitDetail, PRDetail, PRPage, JiraIssue, Workspace, KubeContext, KubeContextSettings, KubeDeploymentSummary, KubeDeploymentDetail, KubeResourceKind, KubeResourceList, LocalChangesSnapshot, ForceFetchPreflight, ForceFetchProgress, InfraProfile, InfraScopeMap, InfraSimulationRun, InfraSimulatorSettings, InfraTokenProfile, InfraScenario, NotificationPreferences } from '../core/types.js';
+import type { AppConfig, AppNotification, RepoState, RepoGitInfo, DeploymentTagComparison, CacheFile, Provider, CommitDetail, PR, PRDetail, PRPage, JiraIssue, JiraPRSearch, Workspace, KubeContext, KubeContextSettings, KubeDeploymentSummary, KubeDeploymentDetail, KubeResourceKind, KubeResourceList, LocalChangesSnapshot, ForceFetchPreflight, ForceFetchProgress, InfraProfile, InfraScopeMap, InfraSimulationRun, InfraSimulatorSettings, InfraTokenProfile, InfraScenario, NotificationPreferences } from '../core/types.js';
 
 
 export interface DeltaDotAPI {
@@ -10,6 +10,11 @@ export interface DeltaDotAPI {
   findRepos: (workspace: string) => Promise<string[]>;
   loadCache: (workspace: string, base?: string, release?: string) => Promise<CacheFile | null>;
   saveCache: (cache: CacheFile) => Promise<void>;
+  loadOpenPRCache: (workspace: string, repositories: Array<{ path: string; name: string }>) => Promise<PR[]>;
+  replaceOpenPRCacheForRepo: (workspace: string, repoPath: string, prs: PR[]) => Promise<void>;
+  listJiraPRSearches: (workspace: string) => Promise<JiraPRSearch[]>;
+  loadJiraPRSearch: (workspace: string, key: string) => Promise<JiraPRSearch | null>;
+  startJiraPRSearch: (request: { workspace: string; key: string; repos: Array<{ path: string; name: string }>; provider?: Provider; token: string; jiraConfig: { url: string; email: string; apiToken: string }; retry?: boolean }) => Promise<{ started: boolean }>;
   loadCurrentMappingReport: (workspaceId: string) => Promise<unknown | null>;
   saveCurrentMappingReport: (workspaceId: string, report: unknown | null) => Promise<void>;
   infraListProfiles: (workspaceId: string) => Promise<InfraProfile[]>;
@@ -56,6 +61,7 @@ export interface DeltaDotAPI {
   fetchBranchCommits: (repoPath: string, branch: string) => Promise<import('../core/types.js').LatestCommit[]>;
   getRemoteUrl: (repoPath: string) => Promise<string>;
   getRemoteOwnerRepo: (repoPath: string) => Promise<{ owner: string; repo: string } | null>;
+  fetchGitHubSecurityAlerts: (owner: string, repo: string, token: string) => Promise<import('../core/services/github-security.js').GitHubSecurityAlert[]>;
   fetchPRs: (owner: string, repo: string, provider: Provider, token: string, repoName?: string, state?: string, page?: number, pageSize?: number, sourceBranch?: string, targetBranch?: string) => Promise<PRPage>;
   fetchPRDetail: (owner: string, repo: string, prNumber: number, provider: Provider, token: string) => Promise<PRDetail>;
   createPRComment: (owner: string, repo: string, prNumber: number, provider: Provider, token: string, body: string) => Promise<string>;
@@ -116,6 +122,11 @@ const api: DeltaDotAPI = {
   findRepos: (workspace) => ipcRenderer.invoke('find-repos', workspace),
   loadCache: (workspace, base, release) => ipcRenderer.invoke('load-cache', workspace, base, release),
   saveCache: (cache) => ipcRenderer.invoke('save-cache', cache),
+  loadOpenPRCache: (workspace, repositories) => ipcRenderer.invoke('load-open-pr-cache', workspace, repositories),
+  replaceOpenPRCacheForRepo: (workspace, repoPath, prs) => ipcRenderer.invoke('replace-open-pr-cache-for-repo', workspace, repoPath, prs),
+  listJiraPRSearches: (workspace) => ipcRenderer.invoke('list-jira-pr-searches', workspace),
+  loadJiraPRSearch: (workspace, key) => ipcRenderer.invoke('load-jira-pr-search', workspace, key),
+  startJiraPRSearch: (request) => ipcRenderer.invoke('start-jira-pr-search', request),
   loadCurrentMappingReport: (workspaceId) => ipcRenderer.invoke('load-current-mapping-report', workspaceId),
   saveCurrentMappingReport: (workspaceId, report) => ipcRenderer.invoke('save-current-mapping-report', workspaceId, report),
   infraListProfiles: (workspaceId) => ipcRenderer.invoke('infra-list-profiles', workspaceId),
@@ -173,6 +184,7 @@ const api: DeltaDotAPI = {
   fetchBranchCommits: (repoPath, branch) => ipcRenderer.invoke('fetch-branch-commits', repoPath, branch),
   getRemoteUrl: (repoPath) => ipcRenderer.invoke('get-remote-url', repoPath),
   getRemoteOwnerRepo: (repoPath) => ipcRenderer.invoke('get-remote-owner-repo', repoPath),
+  fetchGitHubSecurityAlerts: (owner, repo, token) => ipcRenderer.invoke('fetch-github-security-alerts', owner, repo, token),
   fetchPRs: (owner, repo, provider, token, repoName, state, page, pageSize, sourceBranch, targetBranch) => ipcRenderer.invoke('fetch-prs', owner, repo, provider, token, repoName, state, page, pageSize, sourceBranch, targetBranch),
   fetchPRDetail: (owner, repo, prNumber, provider, token) => ipcRenderer.invoke('fetch-pr-detail', owner, repo, prNumber, provider, token),
   createPRComment: (owner, repo, prNumber, provider, token, body) => ipcRenderer.invoke('create-pr-comment', owner, repo, prNumber, provider, token, body),
